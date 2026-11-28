@@ -8,7 +8,7 @@
       "methods": [
         "post"
       ],
-      "route": "admin/visitor-registration-recovery/{submissionId}/reconcile"
+      "route": "visitor-registration-recovery/{submissionId}/reconcile"
     },
     {
       "type": "http",

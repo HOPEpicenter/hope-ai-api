@@ -9,7 +9,7 @@
         "get",
         "post"
       ],
-      "route": "admin/visitors/{visitorId}/registration-consent"
+      "route": "visitors/{visitorId}/registration-consent"
     },
     {
       "type": "http",

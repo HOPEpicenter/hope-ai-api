@@ -8,7 +8,7 @@
       "methods": [
         "get"
       ],
-      "route": "admin/visitor-registration-recovery-discovery"
+      "route": "visitor-registration-recovery-discovery"
     },
     {
       "type": "http",

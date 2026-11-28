@@ -57,5 +57,58 @@ if ($LASTEXITCODE -eq 0 -and $hits) {
   throw "Found app.http(...) usage in src/functions. Repo is locked to classic model for stability. Remove new-model functions."
 }
 
+# Verify the production visitor consent HTTP contract.
+Assert-Exists ".\permanentVisitorStaffConsent\function.json"
+Assert-Exists ".\dist\functions\permanentVisitorStaffConsent\index.js"
+
+$consentConfig = Get-Content `
+    ".\permanentVisitorStaffConsent\function.json" -Raw |
+    ConvertFrom-Json
+
+$consentTrigger = @(
+    $consentConfig.bindings | Where-Object {
+        $_.type -eq 'httpTrigger'
+    }
+)
+
+if (
+    $consentTrigger.Count -ne 1 -or
+    $consentTrigger[0].route -cne 'visitors/{visitorId}/registration-consent' -or
+    $consentTrigger[0].methods -notcontains 'get' -or
+    $consentTrigger[0].methods -notcontains 'post'
+) {
+    throw 'Invalid production visitor consent HTTP route.'
+}
+
+Write-Host "OK: Production visitor consent route verified."
+
+# Azure Functions reserves routes beginning with admin or runtime.
+foreach ($directory in Get-ChildItem -LiteralPath "." -Directory) {
+    $bindingFile = Join-Path $directory.FullName "function.json"
+
+    if (-not (Test-Path -LiteralPath $bindingFile -PathType Leaf)) {
+        continue
+    }
+
+    $functionConfig = Get-Content -LiteralPath $bindingFile -Raw |
+        ConvertFrom-Json
+
+    foreach ($binding in $functionConfig.bindings) {
+        if ($binding.type -eq "httpTrigger") {
+            $route = [string]$binding.route
+
+            if ([string]::IsNullOrWhiteSpace($route)) {
+                $route = $directory.Name
+            }
+
+            if ($route.Trim("/") -match "^(admin|runtime)") {
+                throw "Reserved Azure Functions HTTP route: $($directory.Name)"
+            }
+        }
+    }
+}
+
+Write-Host "OK: No reserved Azure Functions HTTP routes."
+
 Write-Host "OK: Functions layout looks valid (classic model locked)."
 

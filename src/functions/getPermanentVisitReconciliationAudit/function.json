@@ -8,7 +8,7 @@
       "methods": [
         "get"
       ],
-      "route": "admin/visitor-registration-reconciliation-audit"
+      "route": "visitor-registration-reconciliation-audit"
     },
     {
       "type": "http",

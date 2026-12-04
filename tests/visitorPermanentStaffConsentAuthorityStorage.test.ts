@@ -11,6 +11,7 @@ import { startConsentProtectedSixWeekFollowup as start } from "../src/services/f
 import { readSixWeekVisitorFollowupQueue as queue, readSixWeekVisitorFollowup as readPlan } from "../src/services/followups/readSixWeekVisitorFollowups";
 import type { SixWeekFollowupEvent } from "../src/domain/followups/projectSixWeekVisitorFollowup";
 import { getVisitorRegistrationHistory as history } from "../src/functions/getVisitorRegistrationHistory";
+import { getDashboardFollowups } from "../src/functions/getDashboardFollowups";
 import type { CanonicalStaffIdentity } from "../src/domain/staff/projectStaffDirectory";
 import { postPermanentPublicVisitRegistration as publicEndpoint } from "../src/functions/postPermanentPublicVisitRegistration";
 import { postPermanentVisitReconciliation as recoveryEndpoint } from "../src/functions/postPermanentVisitReconciliation";
@@ -44,6 +45,141 @@ async function request(r: ReturnType<typeof createPermanentVisitorConsentReposit
 async function legacy(v: ReturnType<typeof createIsolatedVisitorTestTable>, consent: boolean) {
   await v.createEntity({partitionKey:"VISITOR_CHECK_IN",rowKey:randomUUID(),visitorId:id,recordedAt:stamp,registrationDetailsJson:JSON.stringify({version:1,contactConsent:consent})});
 }
+test("dashboard followups excludes and reports individually unverified consent", () => fixture(async c => {
+  const staff: CanonicalStaffIdentity = {
+    staffId: actor, displayName: "Synthetic Staff", roleLabel: "Care Team",
+    status: "active", createdAt: stamp, updatedAt: stamp, lastEventId: "synthetic-event",
+    entraTenantId: null, entraObjectId: null, email: null, phone: null, ministryAreaId: null
+  };
+  const unknownId = "synthetic-unknown";
+  const declinedId = "synthetic-declined";
+  const pendingId = "synthetic-pending";
+  const grantedId = "synthetic-granted-held";
+  const repo = createPermanentVisitorConsentRepository(c);
+  assert.equal((await repo.apply(unknownId, { kind: "existing_profile", evidenceId: "unknown-init" })).status, "committed");
+  assert.equal((await repo.apply(declinedId, { kind: "new_profile", evidenceId: "declined-init", initialConsent: false })).status, "committed");
+  assert.equal((await repo.apply(pendingId, { kind: "new_profile", evidenceId: "pending-init", initialConsent: true })).status, "committed");
+  assert.equal((await repo.apply(pendingId, { kind: "public_request", expectedRevision: 1, requestId: "pending-request", requestedConsent: false })).status, "committed");
+  assert.equal((await repo.apply(grantedId, { kind: "new_profile", evidenceId: "granted-init", initialConsent: true })).status, "committed");
+  await environment({ HOPE_API_KEY: key }, async () => {
+    const context: any = { log: { error() {}, warn() {}, info() {} } };
+    await getDashboardFollowups(context, {
+      method: "GET", query: {}, headers: { "x-api-key": key, "x-hope-staff-actor-id": actor }
+    }, {
+      readStaff: async () => staff,
+      readPage: async () => ({
+        items: [id, unknownId, declinedId, pendingId, grantedId].map(visitorId => ({
+          partitionKey: "VISITOR", rowKey: visitorId, visitorId, assignedTo: actor
+        })),
+        cursor: null
+      }),
+      readVisitor: async () => { throw Error("Unexpected visitor read"); }
+    });
+    assert.equal(context.res.status, 200);
+    assert.deepEqual(context.res.body.items, []);
+    assert.deepEqual(context.res.body.consentReview, { restrictedCount: 3, unverifiedCount: 2 });
+    assert.equal(JSON.stringify(context.res.body).includes(unknownId), false);
+    assert.equal(JSON.stringify(context.res.body).includes(id), false);
+    console.log("UNVERIFIED_DASHBOARD_HTTP_STATUS=200");
+  });
+}));
+test("dashboard followups fails closed on corrupt evidence and missing authority table", () => fixture(async c => {
+  const staff: CanonicalStaffIdentity = {
+    staffId: actor, displayName: "Synthetic Staff", roleLabel: "Care Team",
+    status: "active", createdAt: stamp, updatedAt: stamp, lastEventId: "synthetic-event",
+    entraTenantId: null, entraObjectId: null, email: null, phone: null, ministryAreaId: null
+  };
+  await environment({ HOPE_API_KEY: key }, async () => {
+    async function invoke() {
+      const context: any = { log: { error() {}, warn() {}, info() {} } };
+      await getDashboardFollowups(context, {
+        method: "GET", query: {}, headers: { "x-api-key": key, "x-hope-staff-actor-id": actor }
+      }, {
+        readStaff: async () => staff,
+        readPage: async () => ({
+          items: [{ partitionKey: "VISITOR", rowKey: id, visitorId: id, assignedTo: actor }],
+          cursor: null
+        }),
+        readVisitor: async () => { throw Error("Unexpected visitor read"); }
+      });
+      assert.equal(context.res.status, 500);
+      assert.equal(context.res.body.error.code, "GET_DASHBOARD_FOLLOWUPS_FAILED");
+    }
+    await c.createEntity({ partitionKey: id, rowKey: "consent-v1:head", schemaVersion: 1, stateJson: "corrupt", lastOperationId: "missing" });
+    assert.equal(await read(id), "unavailable");
+    await invoke();
+    await c.deleteTable();
+    try {
+      assert.equal(await read(id), "unavailable");
+      await invoke();
+    } finally { await c.createTable(); }
+  });
+}));
+test("dashboard followups retains eligible records under legacy guard", () => fixture(async (_c, v) => {
+  await legacy(v, true);
+  const staff: CanonicalStaffIdentity = {
+    staffId: actor, displayName: "Synthetic Staff", roleLabel: "Care Team",
+    status: "active", createdAt: stamp, updatedAt: stamp, lastEventId: "synthetic-event",
+    entraTenantId: null, entraObjectId: null, email: null, phone: null, ministryAreaId: null
+  };
+  await environment({ HOPE_API_KEY: key, [authority]: undefined }, async () => {
+    const context: any = { log: { error() {}, warn() {}, info() {} } };
+    await getDashboardFollowups(context, {
+      method: "GET", query: {}, headers: { "x-api-key": key, "x-hope-staff-actor-id": actor }
+    }, {
+      readStaff: async () => staff,
+      readPage: async () => ({
+        items: [{ partitionKey: "VISITOR", rowKey: id, visitorId: id, assignedTo: actor }],
+        cursor: null
+      }),
+      readVisitor: async () => ({ visitorId: id, name: "Synthetic", email: "synthetic@example.invalid", createdAt: stamp, updatedAt: stamp }),
+      readCard: async () => ({
+        visitorId: id, displayName: "Synthetic", lastActivityAt: stamp, lastActivitySummary: null,
+        stage: "Guest", stageReason: null, stageUpdatedAt: null, stageUpdatedBy: null,
+        lastNextStep: null, lastNextStepAt: null, lastNextStepCompletedAt: null,
+        lastFollowupAssignedAt: null, lastFollowupOutcome: null, lastFollowupOutcomeAt: null,
+        lastPrayerRequestedAt: null, followupStatus: "action_needed", assignedTo: actor,
+        assignedToName: "Synthetic Staff", attentionState: "needs_attention",
+        followupUrgency: "ON_TRACK", followupOverdue: false, riskLevel: null, riskScore: null,
+        needsFollowup: true, followupResolved: false, recommendedAction: null,
+        priorityBand: "normal", priorityScore: 0, priorityReason: "Synthetic"
+      })
+    });
+    assert.equal(context.res.status, 200);
+    assert.equal(context.res.body.count, 1);
+    assert.equal(context.res.body.items[0].visitorId, id);
+    assert.equal(context.res.body.consentReview, undefined);
+  });
+}));
+test("registration history preserves attendance for missing and unknown authority", () => fixture(async c => {
+  const staff: CanonicalStaffIdentity = {
+    staffId: actor, displayName: "Synthetic Staff", roleLabel: "Care Team",
+    status: "active", createdAt: stamp, updatedAt: stamp, lastEventId: "synthetic-event",
+    entraTenantId: null, entraObjectId: null, email: null, phone: null, ministryAreaId: null
+  };
+  await environment({ FEATURE_PERMANENT_VISITOR_REGISTRATION_HISTORY: "true", HOPE_API_KEY: key }, async () => {
+    async function invoke() {
+      const context: any = {};
+      await history(context, { method: "GET", params: { id }, headers: { "x-api-key": key, "x-hope-staff-actor-id": actor } }, {
+        readStaff: async () => staff,
+        readHistory: async () => ({ status: "ready", registrationCount: 1, truncated: false, items: [{
+          submissionId: "synthetic-submission", serviceId: "synthetic-service", recordedAt: stamp,
+          visitType: "first", churchHome: null, interests: [], invitedBy: null,
+          contactConsentAtRegistration: true, familyAttendance: { status: "not_confirmed" }
+        }] })
+      });
+      assert.equal(context.res.status, 200);
+      assert.equal(context.res.body.currentConsent, "unavailable");
+      assert.equal(context.res.body.history.registrationCount, 1);
+      assert.equal(context.res.body.history.items[0].contactConsentAtRegistration, true);
+      assert.equal(context.res.body.careAssignment, undefined);
+      assert.equal(context.res.body.sixWeekEnrollment, undefined);
+    }
+    await invoke();
+    assert.equal((await createPermanentVisitorConsentRepository(c).apply(id, { kind: "existing_profile", evidenceId: "history-init" })).status, "committed");
+    await invoke();
+  });
+}));
 test("disabled authority preserves legacy receipt reading and disabled guard",()=>fixture(async(c,v)=>{
   await init(c,false); await legacy(v,true);
   for(const flag of [undefined,"false","TRUE",""]) await environment({[authority]:flag},async()=>{assert.equal(await read(id),"granted");assert.equal(await guard(id),null);});
@@ -53,7 +189,7 @@ test("durable grant ignores old receipt decline",()=>fixture(async(c,v)=>{await 
 test("durable decline ignores old receipt grant",()=>fixture(async(c,v)=>{await init(c,false);await legacy(v,true);assert.equal(await read(id),"declined");assert.equal((await guard(id))?.status,409);assert.equal(await expose(id),false);}));
 test("pending withdrawal suppresses without changing effective grant",()=>fixture(async(c)=>{const r=await init(c,true);await request(r,false);assert.equal(await read(id),"pending_verification");assert.equal((await guard(id))?.status,409);assert.equal(await expose(id),false);const s=await r.read(id);assert.equal(s.status,"ready");if(s.status!=="ready")throw Error("state");assert.equal(s.state.effective,"granted");}));
 test("pending grant never authorizes contact",()=>fixture(async(c)=>{const r=await init(c,false);await request(r,true);assert.equal(await read(id),"pending_verification");assert.equal((await guard(id))?.status,409);}));
-test("missing authority and unknown state cannot use legacy grant",()=>fixture(async(c,v)=>{await legacy(v,true);assert.equal(await read(id),"unavailable");assert.equal((await guard(id))?.status,503);await assert.rejects(expose(id));const r=createPermanentVisitorConsentRepository(c);assert.equal((await r.apply(id,{kind:"existing_profile",evidenceId:"synthetic-existing"})).status,"committed");assert.equal(await read(id),"unavailable");}));
+test("missing authority and unknown state cannot use legacy grant",()=>fixture(async(c,v)=>{await legacy(v,true);assert.equal(await read(id),"not_initialized");assert.equal((await guard(id))?.status,409);assert.equal(await expose(id),false);const r=createPermanentVisitorConsentRepository(c);assert.equal((await r.apply(id,{kind:"existing_profile",evidenceId:"synthetic-existing"})).status,"committed");assert.equal(await read(id),"unknown");assert.equal((await guard(id))?.status,409);assert.equal(await expose(id),false);}));
 test("invalid cutover and missing table fail closed",()=>fixture(async(c)=>{await init(c,true);for(const value of [undefined,"invalid",""])await environment({[cutoff]:value},async()=>assert.equal((await guard(id))?.status,503));await c.deleteTable();try{assert.equal(await read(id),"unavailable");assert.equal((await guard(id))?.status,503);}finally{await c.createTable();}}));
 test("missing receipt denies even when authority head appears granted",()=>fixture(async(c)=>{await init(c,true);await c.deleteEntity(id,"consent-v1:op:synthetic-init");assert.equal(await read(id),"unavailable");assert.equal((await guard(id))?.status,503);}));
 test("authority flag cannot be bypassed by disabling legacy guard",()=>fixture(async(c)=>{const r=await init(c,true);await request(r,false);await environment({[oldGuard]:"false"},async()=>{assert.equal((await guard(id))?.status,409);assert.equal((await guard(id,async()=>"legacy_no_evidence"))?.status,503);});}));
@@ -954,7 +1090,7 @@ test("atomic Staff enrollment preserves authorization consent and existing plans
     for (const [visitorId, status] of [
       [declinedId, 409],
       [pendingId, 409],
-      [missingId, 503]
+      [missingId, 409]
     ] as const) {
       const denied = await startSixWeekVisitorFollowup(
         input(visitorId), dependencies

@@ -50,6 +50,14 @@ Status: Express route parity is considered effectively aligned with Azure Functi
 | `/api/_protected/ping` | `protectedPing` | Yes | Yes | Final route parity contract. |
 | `/api/legacy/export` | `getLegacyExport` | Yes | Partial | Legacy/export surface; not a priority unless used by migration/export workflows. |
 
+In consent-authority mode the general dashboard followups response includes
+`consentReview.restrictedCount` and `consentReview.unverifiedCount`, matching the
+six-week queue's aggregate reporting shape. Counts cover records scanned for
+the current page, not necessarily the entire queue. Uninitialized and valid
+unknown consent are excluded as unverified; unavailable or corrupt authority
+still fails the request. The contact writer hold and protected Care view remain
+independent gates.
+
 ## Readiness notes
 
 - Route parity work is complete enough to stop route hunting.

@@ -1,6 +1,7 @@
 import { requireApiKeyForFunction } from "../_shared/apiKey";
 import { contactWriterHoldEnabled } from "../../services/followups/permanentVisitorContactWriterHold";
-import { mayExposeRegistrationContactWork } from "../../services/followups/mayExposeRegistrationContactWork";
+import { assessRegistrationContactWork, mayExposeRegistrationContactWork } from "../../services/followups/mayExposeRegistrationContactWork";
+import { registrationConsentAuthorityEnabled } from "../../services/followups/readLatestRegistrationConsent";
 import { isTerminalFollowupOutcome } from "../../services/followups/isTerminalFollowupOutcome";
 import {
   getFormationProfilesTableClient,
@@ -118,6 +119,8 @@ export async function getDashboardFollowups(
 
     const collected: FunctionFormationProfileEntity[] = [];
     let orphanFollowupsExcluded = 0;
+    let restrictedCount = 0;
+    let unverifiedCount = 0;
     let sourceCursor = requestedCursor;
     let sourceHasMore = true;
 
@@ -137,11 +140,15 @@ export async function getDashboardFollowups(
           continue;
         }
 
-        if (!protectedCareView &&
-            !(await (
-              deps.mayExposeLegacy ?? mayExposeRegistrationContactWork
-            )(visitorId))) {
-          continue;
+        if (!protectedCareView) {
+          const visibility = deps.mayExposeLegacy
+            ? (await deps.mayExposeLegacy(visitorId) ? "visible" : "restricted")
+            : await assessRegistrationContactWork(visitorId);
+          if (visibility !== "visible") {
+            if (visibility === "unverified") unverifiedCount++;
+            else restrictedCount++;
+            continue;
+          }
         }
 
         const visitor = await readVisitor(visitorId);
@@ -323,6 +330,9 @@ export async function getDashboardFollowups(
         cursor: nextCursor,
         nextCursor,
         items,
+        ...(!protectedCareView && registrationConsentAuthorityEnabled()
+          ? { consentReview: { restrictedCount, unverifiedCount } }
+          : {}),
         projectionIntegrity: {
           ...projectionIntegrity.projectionIntegrity,
           orphanFollowupsExcluded

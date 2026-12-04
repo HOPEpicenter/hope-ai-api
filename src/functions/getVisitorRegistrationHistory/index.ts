@@ -62,6 +62,7 @@ export async function getVisitorRegistrationHistory(
     // Preserve the existing dashboard wire contract. Pending verification is
     // not a verified decline; hide contact controls without erasing history.
     const currentConsent = decision === "pending_verification" ||
+      decision === "not_initialized" || decision === "unknown" ||
       (contactWriterHoldEnabled() && (decision === "granted" || decision === "legacy_no_evidence"))
       ? "unavailable" : decision;
     if (!["granted", "declined", "legacy_no_evidence", "unavailable"].includes(currentConsent)) {

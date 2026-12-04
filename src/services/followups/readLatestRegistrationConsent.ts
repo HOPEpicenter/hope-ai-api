@@ -10,6 +10,8 @@ export type RegistrationConsent =
   | "granted"
   | "declined"
   | "pending_verification"
+  | "not_initialized"
+  | "unknown"
   | "legacy_no_evidence"
   | "unavailable";
 
@@ -42,10 +44,11 @@ async function readAuthority(visitorId: string): Promise<RegistrationConsent> {
         new Date(cutover).toISOString() !== cutover) return "unavailable";
     const repository = createPermanentVisitorConsentRepository(getTableClient("VisitorFollowupEvents"), true);
     const current = await repository.read(visitorId);
+    if (current.status === "not_initialized") return "not_initialized";
     if (current.status !== "ready") return "unavailable";
     if (current.state.pending !== null) return "pending_verification";
     if (permitsContactWork(current.state)) return "granted";
-    return current.state.effective === "declined" ? "declined" : "unavailable";
+    return current.state.effective === "declined" ? "declined" : "unknown";
   } catch { return "unavailable"; }
 }
 

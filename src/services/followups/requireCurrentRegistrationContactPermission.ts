@@ -13,6 +13,7 @@ export type RegistrationContactFailure = {
   accepted: false;
   status: 409 | 503;
   error: string;
+  reason?: "unverified";
 };
 
 /** Additional guard only; existing staff and channel checks still apply.
@@ -32,6 +33,12 @@ export async function requireCurrentRegistrationContactPermission(
     }
     if (consent === "declined") {
       return { accepted: false, status: 409, error: "Visitor declined follow-up permission" };
+    }
+    if (consent === "not_initialized") {
+      return { accepted: false, status: 409, error: "Visitor consent not yet initialized", reason: "unverified" };
+    }
+    if (consent === "unknown") {
+      return { accepted: false, status: 409, error: "Visitor consent not yet verified", reason: "unverified" };
     }
     if (consent === "granted" && contactWriterHoldEnabled()) {
       return { accepted: false, status: 503, error: CONTACT_WRITER_HOLD_MESSAGE };

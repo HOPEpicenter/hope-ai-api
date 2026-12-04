@@ -240,6 +240,15 @@ async function requireCurrentRegistrationConsent(
         "Visitor declined follow-up permission"
       );
     }
+    if (consent === "not_initialized") {
+      return commandFailure(
+        409,
+        "Visitor consent not yet initialized"
+      );
+    }
+    if (consent === "unknown") {
+      return commandFailure(409, "Visitor consent not yet verified");
+    }
 
     if (consent === "granted" && contactWriterHoldEnabled() && !coordinatedSixWeekWrite) {
       return commandFailure(503, CONTACT_WRITER_HOLD_MESSAGE);

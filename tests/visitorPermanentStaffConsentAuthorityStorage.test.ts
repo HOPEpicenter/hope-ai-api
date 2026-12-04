@@ -15,6 +15,13 @@ import { getDashboardFollowups } from "../src/functions/getDashboardFollowups";
 import type { CanonicalStaffIdentity } from "../src/domain/staff/projectStaffDirectory";
 import { postPermanentPublicVisitRegistration as publicEndpoint } from "../src/functions/postPermanentPublicVisitRegistration";
 import { postPermanentVisitReconciliation as recoveryEndpoint } from "../src/functions/postPermanentVisitReconciliation";
+import { listVisitorsRecords } from "../src/functions/_shared/visitorsRepository";
+import { AzureTableVisitorsRepository } from "../src/repositories/visitorsRepository";
+import { listVisitors } from "../src/services/visitors/listVisitors";
+import { createOperationalVisitorProvenance } from "../src/contracts/visitorProvenance.v1";
+import { buildOpsFollowupsQueue } from "../src/services/followups/buildOpsFollowupsQueue";
+import { EngagementsService } from "../src/services/engagements/engagementsService";
+import { EngagementEventsRepository } from "../src/repositories/engagementEventsRepository";
 const authority = "FEATURE_PERMANENT_VISITOR_CONSENT_AUTHORITY";
 const oldGuard = "FEATURE_PERMANENT_VISITOR_CONSENT_GUARD";
 const cutoff = "HOPE_PERMANENT_VISITOR_CONSENT_CUTOVER";
@@ -45,6 +52,114 @@ async function request(r: ReturnType<typeof createPermanentVisitorConsentReposit
 async function legacy(v: ReturnType<typeof createIsolatedVisitorTestTable>, consent: boolean) {
   await v.createEntity({partitionKey:"VISITOR_CHECK_IN",rowKey:randomUUID(),visitorId:id,recordedAt:stamp,registrationDetailsJson:JSON.stringify({version:1,contactConsent:consent})});
 }
+test("directory classifies only configured IDs without changing visitor provenance", () => fixture(async (_c, v) => {
+  const configured = randomUUID();
+  const genuine = randomUUID();
+  const provenance = createOperationalVisitorProvenance(stamp);
+  for (const visitorId of [configured, genuine]) {
+    await v.createEntity({
+      partitionKey: "VISITOR", rowKey: visitorId, name: "Synthetic fixture",
+      createdAt: stamp, updatedAt: stamp, provenanceJson: JSON.stringify(provenance)
+    });
+  }
+  const repository = new AzureTableVisitorsRepository({ getTableClient: () => v });
+  async function check(expected: boolean) {
+    const functionList = await listVisitorsRecords({ limit: 25 });
+    const expressList = await listVisitors({ visitorsRepository: repository, limit: 25 });
+    for (const result of [functionList, expressList]) {
+      assert.equal(result.count, 2);
+      assert.equal(result.items.length, 2);
+      assert.equal(result.items.find(item => item.visitorId === configured)?.isConfiguredSynthetic, expected);
+      assert.equal(result.items.find(item => item.visitorId === genuine)?.isConfiguredSynthetic, false);
+      assert.deepEqual(result.items.find(item => item.visitorId === configured)?.provenance, provenance);
+    }
+  }
+  await environment({ HOPE_SYNTHETIC_VISITOR_IDS: undefined }, async () => {
+    await check(false);
+    await environment({ HOPE_SYNTHETIC_VISITOR_IDS: configured }, () => check(true));
+  });
+  const stored = await v.getEntity<{ provenanceJson: string }>("VISITOR", configured);
+  assert.equal(stored.provenanceJson, JSON.stringify(provenance));
+}));
+test("six-week isolation preserves genuine work and consent restrictions", () => fixture(async c => {
+  const configured = randomUUID();
+  const genuine = randomUUID();
+  const declined = randomUUID();
+  const pending = randomUUID();
+  const repo = createPermanentVisitorConsentRepository(c);
+  for (const visitorId of [configured, genuine, declined, pending]) {
+    assert.equal((await repo.apply(visitorId, {
+      kind: "new_profile", evidenceId: "fixture-init", initialConsent: visitorId !== declined
+    })).status, "committed");
+  }
+  assert.equal((await repo.apply(pending, {
+    kind: "public_request", expectedRevision: 1, requestId: "fixture-withdrawal", requestedConsent: false
+  })).status, "committed");
+  const events: SixWeekFollowupEvent[] = [configured, genuine, declined, pending].map(visitorId => ({
+    eventId: `plan-${visitorId}`, visitorId, type: "six_week_followup.plan_started",
+    occurredAt: stamp, actorId: actor,
+    data: { firstVisitDate: "2026-11-24", ownerStaffId: null, contactConsent: true, preferredContactMethod: null }
+  }));
+  const repository = {
+    listAll: async () => events,
+    listByVisitor: async (visitorId: string) => events.filter(event => event.visitorId === visitorId)
+  };
+  const dependencies = {
+    repository,
+    getVisitor: async (visitorId: string) => ({
+      visitorId, name: "Fixture", createdAt: stamp, updatedAt: stamp
+    })
+  };
+  await environment({ HOPE_SYNTHETIC_VISITOR_IDS: undefined }, async () => {
+    const before = await queue("2026-12-30T12:00:00.000Z", dependencies);
+    assert.equal(before.count, 2);
+    assert.equal(before.overdue, 2);
+    assert.equal(before.needsOwner, 2);
+    assert.deepEqual(before.consentReview, { restrictedCount: 2, unverifiedCount: 0 });
+    await environment({ HOPE_SYNTHETIC_VISITOR_IDS: configured }, async () => {
+      const after = await queue("2026-12-30T12:00:00.000Z", dependencies);
+      assert.equal(after.count, 1);
+      assert.equal(after.overdue, 1);
+      assert.equal(after.needsOwner, 1);
+      assert.equal(after.items[0].visitorId, genuine);
+      assert.deepEqual(after.consentReview, before.consentReview);
+      assert.ok(await readPlan(configured, stamp, dependencies));
+      assert.equal((await guard(declined))?.status, 409);
+      assert.equal((await guard(pending))?.status, 409);
+      assert.equal((await repo.read(configured)).status, "ready");
+      assert.equal(events.length, 4);
+    });
+  });
+}));
+test("configured IDs do not enter ops queues or owner totals", () => fixture(async (c, v) => {
+  const configured = randomUUID();
+  const genuine = randomUUID();
+  for (const visitorId of [configured, genuine]) {
+    await c.createEntity({
+      partitionKey: "fixture-events", rowKey: visitorId, visitorId,
+      type: "FOLLOWUP_ASSIGNED", occurredAt: stamp, assigneeId: actor
+    });
+    await v.createEntity({
+      partitionKey: "VISITOR", rowKey: visitorId, name: "Fixture",
+      createdAt: stamp, updatedAt: stamp
+    });
+  }
+  const options = {
+    eventsTable: c, profilesTable: v, engagementService: new EngagementsService(new EngagementEventsRepository()),
+    limit: 25, cursor: 0, includeResolved: true, includeSynthetic: true, enrichmentMode: "task-preview" as const
+  };
+  await environment({ [authority]: undefined, [oldGuard]: undefined, HOPE_SYNTHETIC_VISITOR_IDS: undefined }, async () => {
+    const before = await buildOpsFollowupsQueue(options);
+    assert.equal(before.stats.total, 2);
+    assert.equal(before.owners[0].total, 2);
+    await environment({ HOPE_SYNTHETIC_VISITOR_IDS: configured }, async () => {
+      const after = await buildOpsFollowupsQueue(options);
+      assert.equal(after.stats.total, 1);
+      assert.equal(after.owners[0].total, 1);
+      assert.equal(after.items[0].visitorId, genuine);
+    });
+  });
+}));
 test("dashboard followups excludes and reports individually unverified consent", () => fixture(async c => {
   const staff: CanonicalStaffIdentity = {
     staffId: actor, displayName: "Synthetic Staff", roleLabel: "Care Team",

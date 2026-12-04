@@ -1,10 +1,11 @@
 import type { VisitorsRepository, Visitor } from "../../repositories";
+import { classifyConfiguredSyntheticVisitor } from "./isSyntheticVisitorRecord";
 
 export type ListVisitorsResult = {
   ok: true;
   count: number;
   limit: number;
-  items: Visitor[];
+  items: Array<Visitor & { isConfiguredSynthetic: boolean }>;
 };
 
 export async function listVisitors(input: {
@@ -19,6 +20,6 @@ export async function listVisitors(input: {
     ok: true,
     count,
     limit,
-    items,
+    items: items.map(classifyConfiguredSyntheticVisitor),
   };
 }

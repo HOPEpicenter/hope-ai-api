@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {
-  isSyntheticVisitorRecord
+  isSyntheticVisitorRecord,
+  isConfiguredSyntheticVisitorId
 } from "../../src/services/visitors/isSyntheticVisitorRecord";
 import {
   isSyntheticOperationalRecord
@@ -95,6 +96,23 @@ for (const input of ministryCases) {
     false,
     `${input.name} should remain a ministry record`
   );
+}
+
+const savedIds = process.env.HOPE_SYNTHETIC_VISITOR_IDS;
+try {
+  const configured = "3b80fdef-b8f8-4a2d-b751-102223344555";
+  delete process.env.HOPE_SYNTHETIC_VISITOR_IDS;
+  assert.equal(isConfiguredSyntheticVisitorId(configured), false);
+  process.env.HOPE_SYNTHETIC_VISITOR_IDS = ` , ${configured}, `;
+  assert.equal(isConfiguredSyntheticVisitorId(configured), true);
+  assert.equal(isSyntheticVisitorRecord({ visitorId: configured }), true);
+  assert.equal(isConfiguredSyntheticVisitorId(configured.toUpperCase()), false);
+  assert.equal(isConfiguredSyntheticVisitorId(`${configured}-extra`), false);
+  assert.equal(isConfiguredSyntheticVisitorId(configured.slice(0, -1)), false);
+  assert.equal(isConfiguredSyntheticVisitorId(""), false);
+} finally {
+  if (savedIds === undefined) delete process.env.HOPE_SYNTHETIC_VISITOR_IDS;
+  else process.env.HOPE_SYNTHETIC_VISITOR_IDS = savedIds;
 }
 
 console.log("isSyntheticVisitorRecord.test.ts passed");

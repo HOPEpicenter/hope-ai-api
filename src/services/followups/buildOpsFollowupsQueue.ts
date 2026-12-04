@@ -14,6 +14,7 @@ import { computeEngagementScoreV1 } from "../../domain/engagement/computeEngagem
 import { deriveFormationState } from "../../ops/formationState";
 import { EngagementsService } from "../engagements/engagementsService";
 import { isSyntheticOperationalRecord } from "../ops/isSyntheticOperationalRecord";
+import { isConfiguredSyntheticVisitorId } from "../visitors/isSyntheticVisitorRecord";
 import { buildOperatorOwnerRef } from "../operators/operatorIdentity";
 import { getVisitorById } from "../../functions/_shared/visitorsRepository";
 import { readCanonicalVisitorIdentity } from "../dashboard/visitorIdentity";
@@ -335,8 +336,13 @@ export async function buildOpsFollowupsQueue(opts: BuildOpsFollowupsQueueOptions
   }
 
   // Filter before identity enrichment, pagination, owner totals and stats.
-  // Historical resolved work is still available through includeResolved.
+  // Historical resolved work remains available through includeResolved,
+  // except for explicitly configured synthetic IDs.
   for (const [visitorId, state] of stateByVisitor) {
+    if (isConfiguredSyntheticVisitorId(visitorId)) {
+      stateByVisitor.delete(visitorId);
+      continue;
+    }
     const signals = deriveQueueSignals(state);
     if (signals.needsFollowup && !signals.followupResolved &&
         !(await mayExposeRegistrationContactWork(visitorId))) {

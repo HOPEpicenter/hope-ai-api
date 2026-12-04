@@ -10,6 +10,19 @@ function normalize(value: unknown): string {
   return String(value ?? "").trim().toLowerCase();
 }
 
+export function isConfiguredSyntheticVisitorId(visitorId: string | null | undefined): boolean {
+  if (!visitorId) return false;
+  return (process.env.HOPE_SYNTHETIC_VISITOR_IDS ?? "")
+    .split(",")
+    .some(id => id.trim() !== "" && id.trim() === visitorId);
+}
+
+export function classifyConfiguredSyntheticVisitor<T extends { visitorId: string }>(
+  visitor: T
+): T & { isConfiguredSynthetic: boolean } {
+  return { ...visitor, isConfiguredSynthetic: isConfiguredSyntheticVisitorId(visitor.visitorId) };
+}
+
 export function isSyntheticVisitorRecord(input: SyntheticVisitorRecordInput): boolean {
   const visitorId = normalize(input.visitorId);
   const email = normalize(input.email);
@@ -17,6 +30,7 @@ export function isSyntheticVisitorRecord(input: SyntheticVisitorRecordInput): bo
   const name = normalize(input.name);
   const metadata = input.metadata ?? {};
 
+  if (isConfiguredSyntheticVisitorId(input.visitorId)) return true;
   if (metadata.dummy === true || metadata.synthetic === true || metadata.test === true) return true;
 
   if (email.startsWith("dummy+") && email.endsWith("@example.com")) return true;

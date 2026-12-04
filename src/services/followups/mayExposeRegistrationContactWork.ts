@@ -1,11 +1,16 @@
 import { contactWriterHoldEnabled, CONTACT_WRITER_HOLD_MESSAGE } from "./permanentVisitorContactWriterHold";
 import { requireCurrentRegistrationContactPermission } from "./requireCurrentRegistrationContactPermission";
 
-// A known decline is not actionable; uncertainty is not an empty queue.
-// The independent registration consent flag is enforced by the shared guard.
-export async function mayExposeRegistrationContactWork(visitorId: string): Promise<boolean> {
+export async function assessRegistrationContactWork(
+  visitorId: string
+): Promise<"visible" | "restricted" | "unverified"> {
   const failure = await requireCurrentRegistrationContactPermission(visitorId);
-  if (!failure) return true;
-  if (failure.status === 409 || (contactWriterHoldEnabled() && failure.error === CONTACT_WRITER_HOLD_MESSAGE)) return false;
+  if (!failure) return "visible";
+  if (failure.reason === "unverified") return "unverified";
+  if (failure.status === 409 || (contactWriterHoldEnabled() && failure.error === CONTACT_WRITER_HOLD_MESSAGE)) return "restricted";
   throw new Error("Current registration consent could not be verified");
+}
+
+export async function mayExposeRegistrationContactWork(visitorId: string): Promise<boolean> {
+  return (await assessRegistrationContactWork(visitorId)) === "visible";
 }

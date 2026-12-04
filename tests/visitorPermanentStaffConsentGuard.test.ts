@@ -4,8 +4,11 @@ import { strict as assert } from "node:assert";
 import {
   assignSixWeekFollowupOwner,
   recordSixWeekTaskOutcome,
-  changeSixWeekFollowupStatus,
-  type SixWeekFollowupCommandDependencies
+  changeSixWeekFollowupStatus
+} from "../src/services/followups/sixWeekVisitorFollowupCommands";
+
+import type {
+  SixWeekFollowupCommandDependencies
 } from "../src/services/followups/sixWeekVisitorFollowupCommands";
 
 import type {
@@ -191,6 +194,42 @@ test("unavailable consent and storage exceptions fail closed", async () => {
     assert.equal(result.accepted, false);
     assert.equal(result.status, 503);
     assert.equal(f.writes(), 0);
+  }
+});
+
+test("uninitialized and unknown consent block resume", async () => {
+  for (const consent of ["not_initialized", "unknown"] as const) {
+    const f = fixture(consent, { paused: true });
+
+    const result =
+      await changeSixWeekFollowupStatus({
+        visitorId,
+        actorId,
+        action: "resume"
+      }, f.deps);
+
+    assert.equal(result.accepted, false);
+    assert.equal(result.status, 409);
+    assert.equal(f.writes(), 0);
+  }
+});
+
+test("uninitialized and unknown consent block assignment and task outcomes", async () => {
+  for (const consent of ["not_initialized", "unknown"] as const) {
+    const f = fixture(consent);
+
+    const result = await recordSixWeekTaskOutcome(task, f.deps);
+    assert.equal(result.accepted, false);
+    assert.equal(result.status, 409);
+    assert.equal(f.writes(), 0);
+
+    const assignment = fixture(consent, { unassigned: true });
+    const assigned = await assignSixWeekFollowupOwner({
+      visitorId, actorId, ownerStaffId: actorId
+    }, assignment.deps);
+    assert.equal(assigned.accepted, false);
+    assert.equal(assigned.status, 409);
+    assert.equal(assignment.writes(), 0);
   }
 });
 

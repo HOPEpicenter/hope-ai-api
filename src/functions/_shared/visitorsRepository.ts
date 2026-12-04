@@ -2,6 +2,7 @@ import { randomUUID } from "crypto";
 import type { TableClient } from "@azure/data-tables";
 import { getTableClient } from "./tableClient";
 import { ensureTableExists } from "../../shared/storage/ensureTableExists";
+import { classifyConfiguredSyntheticVisitor } from "../../services/visitors/isSyntheticVisitorRecord";
 import {
   createOperationalVisitorProvenance,
   parseVisitorProvenance,
@@ -272,7 +273,7 @@ async function getVisitorByIdWithDependencies(
 export async function listVisitorsRecords(
   input: { limit: number },
   dependencies: FunctionVisitorRepositoryDependencies = {}
-): Promise<{ items: FunctionVisitor[]; count: number }> {
+): Promise<{ items: Array<FunctionVisitor & { isConfiguredSynthetic: boolean }>; count: number }> {
   const table = (dependencies.getTableClient ?? getTableClient)(TABLE);
   await (dependencies.ensureTableExists ?? ensureTableExists)(table);
   const limit = Math.max(1, Math.min(input?.limit ?? 25, 200));
@@ -301,7 +302,7 @@ export async function listVisitorsRecords(
     return 0;
   });
 
-  const items = all.slice(0, limit);
+  const items = all.slice(0, limit).map(classifyConfiguredSyntheticVisitor);
   return { items, count: all.length };
 }
 

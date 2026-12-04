@@ -1475,9 +1475,11 @@ test("Care queue exposes only synchronized current committed ownership", async (
 
   const flag = "FEATURE_PERMANENT_VISITOR_CARE_ASSIGNMENT";
   const previousFlag = process.env[flag];
+  const previousSyntheticIds = process.env.HOPE_SYNTHETIC_VISITOR_IDS;
 
   try {
     process.env[flag] = "true";
+    delete process.env.HOPE_SYNTHETIC_VISITOR_IDS;
 
     for (const client of [consentTable, care, profiles]) {
       const endpoint = new URL(client.url);
@@ -1568,7 +1570,7 @@ test("Care queue exposes only synchronized current committed ownership", async (
       return { profile, card, assignment: committed.assignment };
     }
 
-    const releasedId = "synthetic-queue-release";
+    const releasedId = "3b80fdef-b8f8-4a2d-b751-102223344555";
     const replacedId = "synthetic-queue-replacement";
     const withdrawnId = "synthetic-queue-withdrawal";
 
@@ -1597,6 +1599,13 @@ test("Care queue exposes only synchronized current committed ownership", async (
     );
 
     console.log("VERIFIED_CARE_ASSIGNMENT_VISIBLE=True");
+
+    process.env.HOPE_SYNTHETIC_VISITOR_IDS = releasedId;
+    const excluded = await queue(released);
+    assert.equal(excluded.count, 0);
+    assert.equal(excluded.summary.totalCandidates, 0);
+    assert.ok(await getFormationProfileByVisitorId(profiles, releasedId));
+    delete process.env.HOPE_SYNTHETIC_VISITOR_IDS;
 
     assert.equal((await queue(released, {
       ...released.card,
@@ -1672,6 +1681,8 @@ test("Care queue exposes only synchronized current committed ownership", async (
 
     console.log("DEFAULT_OFF_CARE_QUEUE_HOLD_PRESERVED=True");
   } finally {
+    if (previousSyntheticIds === undefined) delete process.env.HOPE_SYNTHETIC_VISITOR_IDS;
+    else process.env.HOPE_SYNTHETIC_VISITOR_IDS = previousSyntheticIds;
     if (previousFlag === undefined) {
       delete process.env[flag];
     } else {
@@ -1703,6 +1714,7 @@ test("dashboard followups exposes protected ownership only for explicit Care vie
   const keys = [
     "FEATURE_PERMANENT_VISITOR_CONSENT_AUTHORITY",
     "FEATURE_PERMANENT_VISITOR_CARE_ASSIGNMENT",
+    "HOPE_SYNTHETIC_VISITOR_IDS",
     "HOPE_API_KEY"
   ];
 
@@ -1711,7 +1723,7 @@ test("dashboard followups exposes protected ownership only for explicit Care vie
   );
 
   const stamp = "2026-11-24T12:00:00.000Z";
-  const visitorId = "synthetic-dashboard-care";
+  const visitorId = "3b80fdef-b8f8-4a2d-b751-102223344555";
   const ownerId = "synthetic-care-owner";
   const apiKey = "synthetic-dashboard-care-key";
 
@@ -1780,6 +1792,7 @@ test("dashboard followups exposes protected ownership only for explicit Care vie
       "true";
     process.env.FEATURE_PERMANENT_VISITOR_CARE_ASSIGNMENT =
       "true";
+    delete process.env.HOPE_SYNTHETIC_VISITOR_IDS;
 
     async function invoke(
       careView: boolean,
@@ -1886,6 +1899,13 @@ test("dashboard followups exposes protected ownership only for explicit Care vie
     assert.equal(protectedReads, before);
 
     console.log("DASHBOARD_STAFF_AUTHORIZATION_PRESERVED=True");
+
+    process.env.HOPE_SYNTHETIC_VISITOR_IDS = visitorId;
+    assert.equal((await invoke(true)).body.count, 0);
+    assert.equal((await invoke(false)).body.count, 0);
+    assert.equal(protectedReads, before);
+    assert.equal(legacyReads, 1);
+    delete process.env.HOPE_SYNTHETIC_VISITOR_IDS;
 
     delete process.env.FEATURE_PERMANENT_VISITOR_CARE_ASSIGNMENT;
 

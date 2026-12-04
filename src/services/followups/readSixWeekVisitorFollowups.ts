@@ -11,6 +11,7 @@ import {
 import { contactWriterHoldEnabled } from "./permanentVisitorContactWriterHold";
 import { readLatestRegistrationConsent, registrationConsentAuthorityEnabled,
   registrationConsentGuardEnabled } from "./readLatestRegistrationConsent";
+import { isConfiguredSyntheticVisitorId } from "../visitors/isSyntheticVisitorRecord";
 
 type PlanVisibility = "visible" | "restricted" | "unverified";
 
@@ -157,7 +158,8 @@ export async function readSixWeekVisitorFollowupQueue(
     await repository.listAll(),
     normalizedAsOf
   ).filter(plan =>
-    plan.status === "active" || plan.status === "paused"
+    (plan.status === "active" || plan.status === "paused") &&
+    !isConfiguredSyntheticVisitorId(plan.visitorId)
   );
 
   // Keep verified work available without granting permission to

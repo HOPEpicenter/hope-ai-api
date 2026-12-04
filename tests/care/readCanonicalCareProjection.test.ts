@@ -130,6 +130,31 @@ async function main(): Promise<void> {
     "2026-09-03T00:00:00.000Z"
   );
 
+  const configuredId = "3b80fdef-b8f8-4a2d-b751-102223344555";
+  const genuineId = "3b80fdef-b8f8-4a2d-b751-102223344556";
+  const prior = process.env.HOPE_SYNTHETIC_VISITOR_IDS;
+  try {
+    process.env.HOPE_SYNTHETIC_VISITOR_IDS = configuredId;
+    const reads: string[] = [];
+    const filtered = await readCanonicalCareProjection({
+      profiles: [configuredId, genuineId].map(visitorId => ({
+        ...openProfile, visitorId, rowKey: visitorId
+      })),
+      readDashboardCard: async visitorId => {
+        reads.push(visitorId);
+        return card(visitorId);
+      }
+    });
+    assert.deepEqual(reads, [genuineId]);
+    assert.equal(filtered.count, 1);
+    assert.equal(filtered.summary.totalCandidates, 1);
+    assert.equal(filtered.summary.assignedCount, 1);
+    assert.equal(filtered.items[0].visitorId, genuineId);
+  } finally {
+    if (prior === undefined) delete process.env.HOPE_SYNTHETIC_VISITOR_IDS;
+    else process.env.HOPE_SYNTHETIC_VISITOR_IDS = prior;
+  }
+
   console.log(
     "readCanonicalCareProjection.test.ts passed"
   );

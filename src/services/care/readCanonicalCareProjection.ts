@@ -13,6 +13,7 @@ import {
   isTerminalFollowupOutcome
 } from "../followups/isTerminalFollowupOutcome";
 import { mayExposeRegistrationContactWork } from "../followups/mayExposeRegistrationContactWork";
+import { isConfiguredSyntheticVisitorId } from "../visitors/isSyntheticVisitorRecord";
 import {
   readCareCandidateList,
   type ReadCareCandidateListResult
@@ -59,6 +60,7 @@ export async function readCanonicalCareProjection(
   const eligibleProfiles: FunctionFormationProfileEntity[] = [];
 
   for (const profile of input.profiles) {
+    if (isConfiguredSyntheticVisitorId(profile.visitorId)) continue;
     if (protectedMode) {
       if (!isOpenAssignedFollowup(profile)) continue;
     } else if (isOpenAssignedFollowup(profile) &&

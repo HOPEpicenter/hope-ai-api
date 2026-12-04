@@ -2,6 +2,7 @@ import { requireApiKeyForFunction } from "../_shared/apiKey";
 import { contactWriterHoldEnabled } from "../../services/followups/permanentVisitorContactWriterHold";
 import { assessRegistrationContactWork, mayExposeRegistrationContactWork } from "../../services/followups/mayExposeRegistrationContactWork";
 import { registrationConsentAuthorityEnabled } from "../../services/followups/readLatestRegistrationConsent";
+import { isConfiguredSyntheticVisitorId } from "../../services/visitors/isSyntheticVisitorRecord";
 import { isTerminalFollowupOutcome } from "../../services/followups/isTerminalFollowupOutcome";
 import {
   getFormationProfilesTableClient,
@@ -139,6 +140,8 @@ export async function getDashboardFollowups(
           orphanFollowupsExcluded++;
           continue;
         }
+
+        if (isConfiguredSyntheticVisitorId(visitorId)) continue;
 
         if (!protectedCareView) {
           const visibility = deps.mayExposeLegacy

@@ -4,6 +4,14 @@ This document records the current HOPE API runtime route surface.
 
 Azure Functions are configured with `authLevel: anonymous`, but protected routes enforce `HOPE_API_KEY` inside the handler through `requireApiKeyForFunction(...)` or Express `requireApiKey(...)`.
 
+`HOPE_SYNTHETIC_VISITOR_IDS` is an optional server-side, comma-separated list
+of owner-confirmed visitor IDs. It defaults to empty; surrounding whitespace
+around entries is ignored, but IDs otherwise match exactly and case-sensitively.
+Configured IDs are excluded from actionable six-week, Care and follow-up
+queues and their counts. Directory items expose `isConfiguredSynthetic`
+without changing stored provenance or deleting history. Configuration does not
+grant access or bypass consent checks.
+
 ## Surface Categories
 
 | Surface | Meaning | Auth |
@@ -26,7 +34,7 @@ Azure Functions are configured with `authLevel: anonymous`, but protected routes
 | Method | Route | Purpose | Auth |
 |---|---|---|---|
 | POST | `/api/visitors` | Create visitor | `HOPE_API_KEY` where protected adapter is used |
-| GET | `/api/visitors` | List visitors | `HOPE_API_KEY` where protected adapter is used |
+| GET | `/api/visitors` | List visitors, including additive `isConfiguredSynthetic` per item | `HOPE_API_KEY` where protected adapter is used |
 | GET | `/api/visitors/{id}` | Read visitor | `HOPE_API_KEY` where protected adapter is used |
 | GET | `/api/visitors/{id}/summary` | Visitor summary | `HOPE_API_KEY` |
 | GET | `/api/visitors/{id}/dashboard-card` | Visitor dashboard card | `HOPE_API_KEY` |

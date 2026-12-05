@@ -1,4 +1,5 @@
 import { requireApiKeyForFunction } from "../_shared/apiKey";
+import { resolveSixWeekAdministrativeOverride } from "../_shared/adminStaffActor";
 import { getFeatureFlags } from "../../config/featureFlags";
 import { getSixWeekScriptGuidance } from "../../domain/followups/sixWeekScriptGuidance";
 import {
@@ -12,7 +13,11 @@ import {
 
 export async function getSixWeekVisitorFollowup(
   context: any,
-  req: any
+  req: any,
+  dependencies: {
+    resolveAdmin?: typeof resolveSixWeekAdministrativeOverride;
+    readPlan?: typeof readSixWeekVisitorFollowup;
+  } = {}
 ): Promise<void> {
   const requestId = getRequestId(req);
 
@@ -39,7 +44,19 @@ export async function getSixWeekVisitorFollowup(
       return;
     }
 
-    const plan = await readSixWeekVisitorFollowup(
+    const administrative = await (
+      dependencies.resolveAdmin ?? resolveSixWeekAdministrativeOverride
+    )(req);
+    if (!administrative.ok) {
+      context.res = {
+        status: administrative.status,
+        headers: { "content-type": "application/json; charset=utf-8" },
+        body: administrative.body
+      };
+      return;
+    }
+
+    const plan = await (dependencies.readPlan ?? readSixWeekVisitorFollowup)(
       visitorId,
       req?.query?.asOf
     );
@@ -52,6 +69,9 @@ export async function getSixWeekVisitorFollowup(
             ok: true,
             requestId,
             plan,
+            ...(administrative.administrativeOverrideVerified === true
+              ? { pastoralOversight: true }
+              : {}),
             ...(getFeatureFlags().sixWeekScriptGuidance
               ? { guidance: getSixWeekScriptGuidance() }
               : {})

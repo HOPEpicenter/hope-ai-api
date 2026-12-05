@@ -68,6 +68,14 @@ All routes require `HOPE_API_KEY`.
 | `POST` | `/api/visitors/{visitorId}/six-week-followup/tasks/{weekNumber}/outcome` | Complete or skip one weekly task as the assigned owner or verified administrator. |
 | `POST` | `/api/visitors/{visitorId}/six-week-followup/status` | Pause, resume, or cancel as the assigned owner or verified administrator. |
 
+On a successful individual plan read, the optional `pastoralOversight: true`
+response field is returned only when the request also supplies the existing
+administrator key and an active configured administrator Staff actor. It is
+a presentation capability, not a mutation credential. Existing consent checks
+still apply, and a failed read is not a missing plan. Requests without those
+administrator headers retain the existing API-key-only read contract; this
+field does not implement administrator-only pilot or scoped Staff reads.
+
 ## Projection Rules
 
 - Exactly six task definitions are backend-owned.

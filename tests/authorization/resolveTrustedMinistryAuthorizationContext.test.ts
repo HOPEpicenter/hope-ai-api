@@ -14,6 +14,8 @@ const TENANT = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const OBJECT = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
 const OTHER_OBJECT = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
 const AUDIENCE = "api://hope-context-test";
+const CLIENT = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+const OTHER_CLIENT = "ffffffff-ffff-4fff-8fff-ffffffffffff";
 const ISSUER = `https://login.microsoftonline.com/${TENANT}/v2.0`;
 
 function configuration(): EntraStaffTokenVerificationConfiguration {
@@ -22,8 +24,9 @@ function configuration(): EntraStaffTokenVerificationConfiguration {
     audience: AUDIENCE,
     requiredPermissions: {
       scopes: ["staff.access"],
-      roles: []
-    }
+      roles: ["Synthetic.Application"]
+    },
+    allowedClientApplicationIds: [CLIENT]
   };
 }
 
@@ -65,12 +68,15 @@ async function run(): Promise<void> {
     audience?: string;
     expiresAt?: number;
     roles?: string[];
+    clientId?: string;
+    scope?: string | null;
   } = {}): Promise<string> {
     return new SignJWT({
       ver: "2.0",
       tid: TENANT,
       oid: options.objectId ?? OBJECT,
-      scp: "staff.access",
+      azp: options.clientId ?? CLIENT,
+      ...(options.scope === null ? {} : { scp: options.scope ?? "staff.access" }),
       ...(options.roles ? { roles: options.roles } : {})
     })
       .setProtectedHeader({ alg: "RS256", kid: "context-test-key" })
@@ -105,7 +111,8 @@ async function run(): Promise<void> {
   for (const [label, expectedRole] of [
     ["Pastor", "pastor"],
     ["Ministry Leader", "ministry_leader"],
-    ["Staff", "staff"]
+    ["Staff", "staff"],
+    ["Care Team Staff", "staff"]
   ] as const) {
     const { result, reads } = await resolve(
       valid,
@@ -124,6 +131,7 @@ async function run(): Promise<void> {
 
   for (const label of [
     "Administrator",
+    "Admin",
     "system_administrator",
     "Youth Leader",
     "",
@@ -195,7 +203,10 @@ async function run(): Promise<void> {
   for (const invalid of [
     "not-a-token",
     await token({ audience: "api://wrong-audience" }),
-    await token({ expiresAt: now - 60 })
+    await token({ expiresAt: now - 60 }),
+    await token({ clientId: OTHER_CLIENT }),
+    await token({ scope: null, roles: ["Synthetic.Application"] }),
+    await token({ scope: "unrelated.scope", roles: ["Synthetic.Application"] })
   ]) {
     await assert.rejects(
       () =>
@@ -218,6 +229,22 @@ async function run(): Promise<void> {
     0,
     "Rejected tokens must never trigger directory access"
   );
+
+  for (const invalidConfiguration of [
+    { ...configuration(), allowedClientApplicationIds: undefined },
+    { ...configuration(), allowedClientApplicationIds: [] },
+    { ...configuration(), requiredPermissions: { roles: ["Synthetic.Application"] } }
+  ]) {
+    await assert.rejects(
+      () => resolveTrustedMinistryAuthorizationContext(valid, invalidConfiguration, {
+        resolveSigningKey,
+        readStaffDirectory: async () => {
+          throw new Error("Directory must not be read with invalid configuration");
+        }
+      }),
+      /Delegated ministry identity configuration is required/
+    );
+  }
 
   console.log("resolveTrustedMinistryAuthorizationContext.test.ts passed");
 }

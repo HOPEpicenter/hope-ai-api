@@ -25,6 +25,11 @@ check(
 );
 check("active Staff", { status: "active", roleLabel: "Staff" }, "staff");
 check("normalized staff", { status: "active", roleLabel: " STAFF " }, "staff");
+check("active Care Team Staff", { status: "active", roleLabel: "Care Team Staff" }, "staff");
+check("normalized Care Team Staff", { status: "active", roleLabel: " CARE TEAM STAFF " }, "staff");
+check("inactive Care Team Staff", { status: "inactive", roleLabel: "Care Team Staff" }, null);
+check("pending Care Team Staff", { status: "pending", roleLabel: "Care Team Staff" }, null);
+check("Admin is not pastoral authority", { status: "active", roleLabel: "Admin" }, null);
 
 check("inactive Pastor", { status: "inactive", roleLabel: "Pastor" }, null);
 check("inactive Ministry Leader", { status: "inactive", roleLabel: "Ministry Leader" }, null);

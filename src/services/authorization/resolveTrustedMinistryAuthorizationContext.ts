@@ -31,12 +31,26 @@ export async function resolveTrustedMinistryAuthorizationContext(
   configuration: EntraStaffTokenVerificationConfiguration,
   dependencies: ResolveTrustedMinistryAuthorizationContextDependencies = {}
 ): Promise<MinistryAuthorizationContextV1> {
+  // Ministry requests require a delegated user token from an explicitly
+  // trusted application. Application-only roles do not identify a Staff user.
+  if (
+    !configuration?.requiredPermissions?.scopes?.includes("staff.access") ||
+    !Array.isArray(configuration.allowedClientApplicationIds) ||
+    configuration.allowedClientApplicationIds.length === 0
+  ) {
+    throw new Error("Delegated ministry identity configuration is required");
+  }
+
   // Authentication must succeed before accessing canonical staff data.
   const verifiedToken = await verifyEntraStaffAccessToken(
     accessToken,
     configuration,
     dependencies.resolveSigningKey
   );
+
+  if (!verifiedToken.scopes.includes("staff.access")) {
+    throw new Error("Delegated staff.access permission is required");
+  }
 
   const verifiedBinding = normalizeEntraStaffBinding(
     verifiedToken.tenantId,

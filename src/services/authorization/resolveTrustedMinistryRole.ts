@@ -24,6 +24,7 @@ export function resolveTrustedMinistryRole(
     case "ministry leader":
       return "ministry_leader";
     case "staff":
+    case "care team staff":
       return "staff";
     default:
       return null;

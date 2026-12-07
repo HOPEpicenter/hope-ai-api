@@ -724,12 +724,13 @@ export function createPermanentVisitorConsentRepository(
    * A narrow trusted Staff operation, invoked only after
    * existing active actor and assignee authorization checks.
    *
-   * No administrator override, generic writer exemption,
-   * consent mutation or automatic communication occurs here.
+   * The command authorizes the actor and assignee. This transaction
+   * independently fences the assignment against consent and plan changes.
    */
   async function appendStaffPlanMutation(
     event: SixWeekFollowupEvent,
-    mode: "owner_claim" | "task_outcome" | "resume"
+    mode: "owner_assignment" | "task_outcome" | "resume",
+    expectedLastEventId?: string
   ): Promise<"claimed" | "conflict" | "blocked" | "unavailable"> {
     try {
       if (!sharedSixWeek ||
@@ -750,9 +751,10 @@ export function createPermanentVisitorConsentRepository(
         ) {
           return "unavailable";
         }
-      } else if (mode === "owner_claim") {
+      } else if (mode === "owner_assignment") {
         if (event.type !== "six_week_followup.owner_assigned" ||
-            event.data.ownerStaffId !== event.actorId ||
+            !validId(event.data.ownerStaffId) ||
+            !validId(expectedLastEventId) ||
             Object.keys(event.data).length !== 1) {
           return "unavailable";
         }
@@ -835,8 +837,12 @@ export function createPermanentVisitorConsentRepository(
         ) {
           return "conflict";
         }
-      } else if (mode === "owner_claim") {
-        if (plan.ownerStaffId) return "conflict";
+      } else if (mode === "owner_assignment") {
+        if (plan.lastEventId !== expectedLastEventId ||
+            plan.ownerStaffId === event.data.ownerStaffId ||
+            event.occurredAt <= plan.lastEventAt) {
+          return "conflict";
+        }
       } else {
         if (plan.status !== "active" ||
             plan.ownerStaffId !== event.actorId) {
@@ -886,8 +892,11 @@ export function createPermanentVisitorConsentRepository(
     }
   }
 
-  async function appendStaffOwnerClaim(event: SixWeekFollowupEvent) {
-    return appendStaffPlanMutation(event, "owner_claim");
+  async function appendStaffOwnerAssignment(
+    event: SixWeekFollowupEvent,
+    expectedLastEventId: string
+  ) {
+    return appendStaffPlanMutation(event, "owner_assignment", expectedLastEventId);
   }
 
   async function appendStaffTaskOutcome(
@@ -914,7 +923,7 @@ export function createPermanentVisitorConsentRepository(
     appendStaffEnrollment,
     appendStaffCareAssignment,
     readCommittedCareAssignment,
-    appendStaffOwnerClaim,
+    appendStaffOwnerAssignment,
     appendStaffTaskOutcome,
     appendStaffPlanResume
   };

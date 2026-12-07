@@ -50,6 +50,7 @@ export async function postSixWeekVisitorFollowupOwner(
     const result = await (dependencies.assignOwner ?? assignSixWeekFollowupOwner)({
       visitorId: req?.params?.visitorId,
       ownerStaffId: body.ownerStaffId,
+      expectedLastEventId: body.expectedLastEventId,
       actorId: actorAuth.actorId,
       administrativeOverrideVerified:
         actorAuth.administrativeOverrideVerified

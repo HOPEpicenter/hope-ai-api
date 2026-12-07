@@ -41,6 +41,9 @@ const later = "2026-11-24T13:00:00.000Z";
 for (const scenario of [
   "authorized_claim",
   "competing_claims",
+  "pastor_and_leader_delegation",
+  "competing_reassignments",
+  "reassignment_withdrawal_race",
   "withdrawal_race",
   "cancellation_race",
   "task_without_contact",
@@ -854,6 +857,84 @@ for (const scenario of [
 
           assert.equal(careWrites, 0);
 
+        } else if (scenario === "pastor_and_leader_delegation" ||
+                   scenario === "competing_reassignments") {
+          const pastor = "synthetic-pastor";
+          const leader = "synthetic-team-leader";
+          const member = "synthetic-team-member";
+          const other = "synthetic-other-team";
+          const team = "synthetic-team";
+          const assign = (
+            actorId: string,
+            ownerStaffId: string,
+            expectedLastEventId?: string,
+            administrativeOverrideVerified?: true
+          ) => assignSixWeekFollowupOwner({
+            visitorId, actorId, ownerStaffId,
+            expectedLastEventId, administrativeOverrideVerified
+          }, {
+            repository,
+            now: () => later,
+            newEventId: () => `assign-${actorId}-${ownerStaffId}`,
+            readActor: async id => ({
+              staffId: id, status: "active",
+              roleLabel: id === pastor ? "Pastor" :
+                id === leader ? "Youth Leader" : "Care Team"
+            }),
+            readAssignee: async id => ({
+              staffId: id,
+              status: id === "synthetic-inactive" ? "inactive" : "active",
+              ministryAreaId: id === member ? team : null
+            }),
+            readAreas: async () => [{
+              ministryAreaId: team,
+              displayName: "Synthetic team",
+              status: "active",
+              leaderStaffIds: [leader],
+              leaderStaffId: leader,
+              createdAt: stamp,
+              updatedAt: stamp,
+              lastEventId: "synthetic-team-created"
+            }]
+          });
+
+          assert.equal((await assign(leader, member)).status, 403);
+          assert.equal((await assign(pastor, "synthetic-inactive")).status, 400);
+          const initial = await assign(pastor, leader, planEvent.eventId);
+          assert.ok(initial.accepted);
+          assert.equal(initial.plan.ownerStaffId, leader);
+          assert.equal(initial.plan.tasks.length, 6);
+          assert.equal((await assign(leader, other)).status, 403);
+          assert.equal((await assign(leader, member, planEvent.eventId)).status, 409);
+
+          if (scenario === "competing_reassignments") {
+            const results = await Promise.all([
+              assign(leader, member, initial.eventId),
+              assign(pastor, other, initial.eventId)
+            ]);
+            assert.equal(results.filter(result => result.accepted).length, 1);
+            assert.equal(results.filter(result => result.status === 409).length, 1);
+          } else {
+            const delegated = await assign(leader, member, initial.eventId);
+            assert.ok(delegated.accepted);
+            assert.equal(delegated.plan.ownerStaffId, member);
+            assert.equal(delegated.plan.remainingTaskCount, 6);
+            assert.equal((await assign(leader, other)).status, 403);
+            const reassigned = await assign(pastor, other, delegated.eventId);
+            assert.ok(reassigned.accepted);
+            assert.equal(reassigned.plan.ownerStaffId, other);
+            const administrator = "synthetic-administrator";
+            const adminAssignment = await assign(administrator, leader, reassigned.eventId, true);
+            assert.ok(adminAssignment.accepted);
+            assert.equal(adminAssignment.plan.ownerStaffId, leader);
+            const assignments = (await repository.listByVisitor(visitorId)).filter(
+              event => event.type === "six_week_followup.owner_assigned"
+            );
+            assert.deepEqual(assignments.map(event => event.actorId), [
+              pastor, leader, pastor, administrator
+            ]);
+          }
+
         } else if (scenario === "competing_claims") {
           const results = await Promise.all([
             claim("synthetic-staff-a"),
@@ -869,6 +950,13 @@ for (const scenario of [
 
         } else {
           let raceInjected = false;
+          const isTransfer = scenario === "reassignment_withdrawal_race";
+          let expectedLastEventId = planEvent.eventId;
+          if (isTransfer) {
+            const initial = await claim("synthetic-previous-owner");
+            assert.ok(initial.accepted);
+            expectedLastEventId = initial.eventId;
+          }
 
           const racingAuthority = createPermanentVisitorConsentRepository({
             getEntity: table.getEntity.bind(table),
@@ -877,7 +965,7 @@ for (const scenario of [
               assert.equal(raceInjected, false);
               raceInjected = true;
 
-              if (scenario === "withdrawal_race") {
+              if (scenario === "withdrawal_race" || isTransfer) {
                 assert.equal((await authority.apply(visitorId, {
                   kind: "public_request",
                   requestId: "synthetic-withdrawal",
@@ -899,7 +987,14 @@ for (const scenario of [
             }
           }, true);
 
-          const result = await racingAuthority.appendStaffOwnerClaim(ownerEvent);
+          const attemptedAssignment = isTransfer ? {
+            ...ownerEvent,
+            occurredAt: "2026-11-24T14:00:00.000Z",
+            actorId: "synthetic-pastor"
+          } : ownerEvent;
+          const result = await racingAuthority.appendStaffOwnerAssignment(
+            attemptedAssignment, expectedLastEventId
+          );
 
           assert.equal(raceInjected, true);
           assert.notEqual(result, "claimed");
@@ -908,7 +1003,11 @@ for (const scenario of [
 
           assert.equal(events.filter(e =>
             e.type === "six_week_followup.owner_assigned"
-          ).length, 0);
+          ).length, isTransfer ? 1 : 0);
+          if (isTransfer) {
+            assert.equal(projectSixWeekVisitorFollowup(events)?.ownerStaffId,
+              "synthetic-previous-owner");
+          }
 
           if (scenario === "cancellation_race") {
             assert.equal(

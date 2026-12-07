@@ -1,5 +1,6 @@
 import type { TableClient, TransactionAction } from "@azure/data-tables";
 import { getTableClient } from "../storage/tableClient";
+import { getTableClient as getExistingTableClient } from "../functions/_shared/tableClient";
 import type { MinistryAreaEvent } from "../domain/ministryAreas/projectMinistryAreas";
 
 const TABLE_NAME = "MinistryAreaEvents";
@@ -52,6 +53,23 @@ export class MinistryAreaEventsRepository {
       head = await table.getEntity(PARTITION_KEY, HEAD_ROW);
     }
 
+    return {
+      events: await this.readEvents(table),
+      version: head.etag,
+      revision: Number(head.revision ?? 0)
+    };
+  }
+
+  async listEvents(): Promise<MinistryAreaEvent[]> {
+    try {
+      return await this.readEvents(getExistingTableClient(TABLE_NAME));
+    } catch (error) {
+      if (isStatus(error, 404)) return [];
+      throw error;
+    }
+  }
+
+  private async readEvents(table: TableClient): Promise<MinistryAreaEvent[]> {
     const events: MinistryAreaEvent[] = [];
     for await (const entity of table.listEntities<EventEntity>({
       queryOptions: { filter: `PartitionKey eq '${PARTITION_KEY}'` }
@@ -67,7 +85,7 @@ export class MinistryAreaEventsRepository {
         data: JSON.parse(entity.dataJson || "{}")
       });
     }
-    return { events, version: head.etag, revision: Number(head.revision ?? 0) };
+    return events;
   }
 
   async appendIfVersion(event: MinistryAreaEvent, version: string): Promise<boolean> {

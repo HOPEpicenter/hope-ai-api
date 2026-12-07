@@ -110,8 +110,9 @@ export class SixWeekFollowupEventsRepository {
     ).appendStaffEnrollment(event);
   }
 
-  async claimConsentProtectedOwner(
-    event: SixWeekFollowupEvent
+  async assignConsentProtectedOwner(
+    event: SixWeekFollowupEvent,
+    expectedLastEventId: string
   ): Promise<"claimed" | "conflict" | "blocked" | "unavailable"> {
     if (!contactWriterHoldEnabled()) return "unavailable";
 
@@ -122,7 +123,7 @@ export class SixWeekFollowupEventsRepository {
 
     return createPermanentVisitorConsentRepository(
       table, true
-    ).appendStaffOwnerClaim(event);
+    ).appendStaffOwnerAssignment(event, expectedLastEventId);
   }
 
   async resumeConsentProtectedPlan(

@@ -22,9 +22,13 @@ import {
   getVisitorById
 } from "../../functions/_shared/visitorsRepository";
 import {
+  readCanonicalStaffDirectory,
   readCanonicalStaffIdentity,
   readMutationActorStaffIdentity
 } from "../staff/readCanonicalStaffDirectory";
+import { projectMinistryAreas } from "../../domain/ministryAreas/projectMinistryAreas";
+import { MinistryAreaEventsRepository } from "../../repositories/ministryAreaEventsRepository";
+import { resolveTrustedMinistryLeadershipScope } from "../authorization/resolveTrustedMinistryLeadershipScope";
 import {
   canOverrideSixWeekPlanOwner
 } from "../authorization/pastoralAuthorization";
@@ -40,13 +44,14 @@ type FollowupRepository = Pick<
   "append" | "listByVisitor"
 > & Partial<Pick<
   SixWeekFollowupEventsRepository,
-  "startConsentProtectedPlan" | "claimConsentProtectedOwner" | "recordConsentProtectedTaskOutcome" | "resumeConsentProtectedPlan"
+  "startConsentProtectedPlan" | "assignConsentProtectedOwner" | "recordConsentProtectedTaskOutcome" | "resumeConsentProtectedPlan"
 >>;
 
 type StaffIdentity = {
   staffId: string;
   status: "active" | "inactive" | "pending";
   roleLabel?: string | null;
+  ministryAreaId?: string | null;
 };
 
 export type SixWeekFollowupCommandDependencies = {
@@ -93,6 +98,7 @@ export type StartSixWeekFollowupInput = {
 export type AssignSixWeekFollowupOwnerInput = {
   visitorId: string;
   ownerStaffId: string;
+  expectedLastEventId?: string;
   actorId: string;
   administrativeOverrideVerified?: true;
 };
@@ -445,6 +451,54 @@ export async function startSixWeekVisitorFollowup(
   });
 }
 
+async function canAssignOwner(
+  plan: SixWeekVisitorFollowupPlan,
+  actor: StaffIdentity,
+  administrativeOverrideVerified?: true
+): Promise<(assignee: StaffIdentity) => boolean> {
+  // Delegation uses the consent-authority writer. Preserve legacy ownership
+  // permissions where the coordinated writer is disabled.
+  const authorityEnabled = contactWriterHoldEnabled();
+  const role = actor.roleLabel?.trim().toLowerCase();
+  if (administrativeOverrideVerified ||
+      (authorityEnabled && role === "pastor")) {
+    return () => true;
+  }
+  if (!plan.ownerStaffId) {
+    return assignee => assignee.staffId === actor.staffId;
+  }
+  if (authorityEnabled && plan.ownerStaffId === actor.staffId) {
+    const events = await new MinistryAreaEventsRepository().listEvents();
+    const areas = resolveTrustedMinistryLeadershipScope(
+      actor.staffId, projectMinistryAreas(events)
+    );
+    return assignee => Boolean(assignee.ministryAreaId &&
+      areas.includes(assignee.ministryAreaId));
+  }
+  return () => false;
+}
+
+export async function readSixWeekOwnerOptions(
+  plan: SixWeekVisitorFollowupPlan,
+  actorId: string,
+  administrativeOverrideVerified?: true
+): Promise<Array<{ staffId: string; displayName: string; roleLabel: string | null }>> {
+  if (plan.status === "completed" || plan.status === "cancelled" ||
+      await requireCurrentRegistrationConsent(plan.visitorId, {}, true)) {
+    return [];
+  }
+
+  const staff = (await readCanonicalStaffDirectory())
+    .filter(identity => identity.status === "active");
+  const actor = staff.find(identity => identity.staffId === actorId);
+  if (!actor) return [];
+
+  const canAssign = await canAssignOwner(plan, actor, administrativeOverrideVerified);
+  return staff
+    .filter(identity => identity.staffId !== plan.ownerStaffId && canAssign(identity))
+    .map(({ staffId, displayName, roleLabel }) => ({ staffId, displayName, roleLabel }));
+}
+
 export async function assignSixWeekFollowupOwner(
   input: AssignSixWeekFollowupOwnerInput,
   dependencies: SixWeekFollowupCommandDependencies = {}
@@ -454,122 +508,103 @@ export async function assignSixWeekFollowupOwner(
   const actorId = normalizeText(input.actorId);
 
   if (!visitorId) return commandFailure(400, "visitorId is required");
-  if (!ownerStaffId) {
-    return commandFailure(400, "ownerStaffId is required");
-  }
+  if (!ownerStaffId) return commandFailure(400, "ownerStaffId is required");
   if (!actorId) return commandFailure(400, "actorId is required");
 
   const actorResult = await requireActiveActor(actorId, dependencies);
   if (actorResult.failure) return actorResult.failure;
 
-  const assigneeFailure = await requireActiveAssignee(
-    ownerStaffId,
-    dependencies
-  );
-  if (assigneeFailure) return assigneeFailure;
+  const assignee = await (
+    dependencies.readAssignee ?? readCanonicalStaffIdentity
+  )(ownerStaffId);
+  if (!assignee || assignee.status !== "active") {
+    return commandFailure(400, "ownerStaffId must reference an active canonical staff identity");
+  }
 
   const repository = repositoryFor(dependencies);
   const existing = projectSixWeekVisitorFollowup(
     await repository.listByVisitor(visitorId)
   );
-
   if (!existing) return commandFailure(404, "Follow-up plan not found");
   if (existing.status === "completed" || existing.status === "cancelled") {
     return commandFailure(409, "Follow-up plan is closed");
   }
-  if (existing.ownerStaffId) {
-    if (input.administrativeOverrideVerified !== true) {
-      if (existing.ownerStaffId === actorId) {
-        return commandFailure(409, "Follow-up plan already has an owner");
-      }
-
-      return commandFailure(
-        403,
-        "Only a verified ministry administrator may reassign a claimed follow-up plan"
-      );
-    }
-  } else if (
-    input.administrativeOverrideVerified !== true &&
-    ownerStaffId !== actorId
-  ) {
-    return commandFailure(
-      403,
-      "A Care Team Staff member may only claim a follow-up plan for themselves"
-    );
+  if (input.expectedLastEventId !== undefined &&
+      input.expectedLastEventId !== existing.lastEventId) {
+    return commandFailure(409, "Follow-up plan changed. Refresh before assigning an owner.");
+  }
+  const authorityEnabled = contactWriterHoldEnabled();
+  if (existing.ownerStaffId === ownerStaffId && existing.ownerStaffId === actorId &&
+      input.administrativeOverrideVerified !== true) {
+    return commandFailure(409, "Follow-up plan already has an owner");
   }
 
-  const coordinatedClaim =
-    contactWriterHoldEnabled() &&
-    !existing.ownerStaffId &&
-    ownerStaffId === actorId &&
-    typeof repository.claimConsentProtectedOwner === "function";
+  const canAssign = await canAssignOwner(
+    existing, actorResult.actor, input.administrativeOverrideVerified
+  );
+  if (!canAssign(assignee)) {
+    if (!existing.ownerStaffId) {
+      return commandFailure(403, "A Care Team Staff member may only claim a follow-up plan for themselves");
+    }
+    return commandFailure(403, authorityEnabled
+      ? "You do not have permission to reassign this follow-up plan"
+      : "Only a verified ministry administrator may reassign a claimed follow-up plan");
+  }
 
-  const consentFailure =
-    await requireCurrentRegistrationConsent(
-      visitorId, dependencies, coordinatedClaim
-    );
-
+  const consentFailure = await requireCurrentRegistrationConsent(
+    visitorId, dependencies, typeof repository.assignConsentProtectedOwner === "function"
+  );
   if (consentFailure) return consentFailure;
 
-  const occurredAt = (
-    dependencies.now ?? (() => new Date().toISOString())
-  )();
-
-  if (coordinatedClaim && repository.claimConsentProtectedOwner) {
-    const event: SixWeekFollowupEvent = {
-      eventId: (dependencies.newEventId ?? defaultEventId)(),
-      visitorId,
-      type: "six_week_followup.owner_assigned",
-      occurredAt,
-      actorId,
-      data: { ownerStaffId }
-    };
-
-    const result = await repository.claimConsentProtectedOwner(event);
-
-    if (result === "blocked") {
-      return commandFailure(409, "Visitor follow-up permission unavailable");
-    }
-
-    if (result === "conflict") {
-      return commandFailure(409, "Follow-up plan or consent changed");
-    }
-
-    if (result !== "claimed") {
-      return commandFailure(503, "Owner claim could not be confirmed");
-    }
-
-    const plan = projectSixWeekVisitorFollowup(
-      await repository.listByVisitor(visitorId), occurredAt
-    );
-
-    if (!plan || plan.ownerStaffId !== actorId) {
-      return commandFailure(503, "Owner claim projection could not be confirmed");
-    }
-
-    return {
-      accepted: true,
-      status: 202,
-      created: true,
-      eventId: event.eventId,
-      eventType: event.type,
-      plan
-    };
+  if (authorityEnabled && existing.ownerStaffId === ownerStaffId) {
+    return commandFailure(409, "This Staff member already owns the follow-up plan");
   }
 
-  return appendAndProject({
-    repository,
-    asOf: occurredAt,
-    successStatus: 202,
-    event: {
-      eventId: (dependencies.newEventId ?? defaultEventId)(),
-      visitorId,
-      type: "six_week_followup.owner_assigned",
-      occurredAt,
-      actorId,
-      data: { ownerStaffId }
-    }
-  });
+  const now = (dependencies.now ?? (() => new Date().toISOString()))();
+  const occurredAt = now > existing.lastEventAt
+    ? now
+    : new Date(Date.parse(existing.lastEventAt) + 1).toISOString();
+  const event: SixWeekFollowupEvent = {
+    eventId: (dependencies.newEventId ?? defaultEventId)(),
+    visitorId,
+    type: "six_week_followup.owner_assigned",
+    occurredAt,
+    actorId,
+    data: { ownerStaffId }
+  };
+
+  if (!authorityEnabled) {
+    return appendAndProject({ repository, asOf: occurredAt, successStatus: 202, event });
+  }
+
+  if (!repository.assignConsentProtectedOwner) {
+    return commandFailure(503, CONTACT_WRITER_HOLD_MESSAGE);
+  }
+  const result = await repository.assignConsentProtectedOwner(event, existing.lastEventId);
+  if (result === "blocked") {
+    return commandFailure(409, "Visitor follow-up permission unavailable");
+  }
+  if (result === "conflict") {
+    return commandFailure(409, "Follow-up plan or consent changed");
+  }
+  if (result !== "claimed") {
+    return commandFailure(503, "Owner assignment could not be confirmed");
+  }
+
+  const events = await repository.listByVisitor(visitorId);
+  const plan = projectSixWeekVisitorFollowup(events, occurredAt);
+  if (!plan || !events.some(item => item.eventId === event.eventId)) {
+    return commandFailure(503, "Owner assignment projection could not be confirmed");
+  }
+
+  return {
+    accepted: true,
+    status: 202,
+    created: true,
+    eventId: event.eventId,
+    eventType: event.type,
+    plan
+  };
 }
 
 export async function recordSixWeekTaskOutcome(

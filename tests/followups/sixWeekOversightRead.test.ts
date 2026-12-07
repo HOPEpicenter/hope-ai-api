@@ -33,12 +33,23 @@ async function run(): Promise<void> {
     }));
   let reads = 0;
   const readPlan = async () => { reads++; return plan; };
-  async function invoke(headers: Record<string, string>) {
+  async function invoke(headers: Record<string, string>, includeOwnerOptions = false) {
     const context: { res?: any } = {};
     await getSixWeekVisitorFollowup(context, {
       headers: { "x-api-key": "test-api-key", ...headers },
-      params: { visitorId: "visitor-1" }
-    }, { resolveAdmin, readPlan });
+      params: { visitorId: "visitor-1" },
+      query: includeOwnerOptions ? { includeOwnerOptions: "true" } : {}
+    }, {
+      resolveAdmin, readPlan,
+      resolveActor: async req => req.headers["x-hope-staff-actor-id"] === "pastor-1"
+        ? { ok: true, actorId: "pastor-1" }
+        : { ok: false, status: 401, body: { ok: false } },
+      readOwnerOptions: async (_plan, actorId, override) => {
+        assert.equal(_plan, plan);
+        assert.equal(override, actorId === "admin-1" ? true : undefined);
+        return [{ staffId: "staff-1", displayName: "Staff fixture", roleLabel: null }];
+      }
+    });
     return context.res;
   }
 
@@ -54,7 +65,13 @@ async function run(): Promise<void> {
   const ordinary = await invoke({});
   assert.equal(ordinary.status, 200);
   assert.equal(ordinary.body.pastoralOversight, undefined);
+  assert.equal(ordinary.body.ownerOptions, undefined);
+  assert.equal((await invoke(adminHeaders, true)).body.ownerOptions[0].staffId, "staff-1");
+  const pastor = await invoke({ "x-hope-staff-actor-id": "pastor-1" }, true);
+  assert.equal(pastor.body.ownerOptions[0].staffId, "staff-1");
+  assert.equal(pastor.body.pastoralOversight, undefined);
   const beforeDenied = reads;
+  assert.equal((await invoke({}, true)).status, 401);
   assert.equal((await invoke({ ...adminHeaders, "x-admin-api-key": "wrong" })).status, 401);
   assert.equal((await invoke({ ...adminHeaders, "x-hope-admin-actor-id": "other" })).status, 403);
   active = false;

@@ -1,5 +1,7 @@
 import { requireApiKeyForFunction } from "../_shared/apiKey";
 import { resolveSixWeekAdministrativeOverride } from "../_shared/adminStaffActor";
+import { resolveSixWeekActorAuthorization } from "../_shared/sixWeekStaffActor";
+import { readSixWeekOwnerOptions } from "../../services/followups/sixWeekVisitorFollowupCommands";
 import { getFeatureFlags } from "../../config/featureFlags";
 import { getSixWeekScriptGuidance } from "../../domain/followups/sixWeekScriptGuidance";
 import {
@@ -17,6 +19,8 @@ export async function getSixWeekVisitorFollowup(
   dependencies: {
     resolveAdmin?: typeof resolveSixWeekAdministrativeOverride;
     readPlan?: typeof readSixWeekVisitorFollowup;
+    resolveActor?: typeof resolveSixWeekActorAuthorization;
+    readOwnerOptions?: typeof readSixWeekOwnerOptions;
   } = {}
 ): Promise<void> {
   const requestId = getRequestId(req);
@@ -56,10 +60,42 @@ export async function getSixWeekVisitorFollowup(
       return;
     }
 
+    let actorId = administrative.actorId;
+    const includeOwnerOptions = req?.query?.includeOwnerOptions === "true";
+    if (includeOwnerOptions && !actorId) {
+      const actor = await (
+        dependencies.resolveActor ?? resolveSixWeekActorAuthorization
+      )(req);
+      if (!actor.ok) {
+        context.res = {
+          status: actor.status,
+          headers: { "content-type": "application/json; charset=utf-8" },
+          body: actor.body
+        };
+        return;
+      }
+      actorId = actor.actorId;
+    }
+
     const plan = await (dependencies.readPlan ?? readSixWeekVisitorFollowup)(
       visitorId,
       req?.query?.asOf
     );
+
+    let ownerOptions: Awaited<ReturnType<typeof readSixWeekOwnerOptions>> | undefined;
+    if (plan && includeOwnerOptions && actorId) {
+      try {
+        ownerOptions = await (dependencies.readOwnerOptions ?? readSixWeekOwnerOptions)(
+          plan, actorId, administrative.administrativeOverrideVerified
+        );
+      } catch (error) {
+        ownerOptions = [];
+        logFunctionError(context, "getSixWeekVisitorFollowup.ownerOptions", error, {
+          requestId,
+          visitorId
+        });
+      }
+    }
 
     context.res = plan
       ? {
@@ -69,6 +105,7 @@ export async function getSixWeekVisitorFollowup(
             ok: true,
             requestId,
             plan,
+            ...(ownerOptions !== undefined ? { ownerOptions } : {}),
             ...(administrative.administrativeOverrideVerified === true
               ? { pastoralOversight: true }
               : {}),

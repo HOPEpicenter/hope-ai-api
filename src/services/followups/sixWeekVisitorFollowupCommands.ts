@@ -26,7 +26,8 @@ import {
   readCanonicalStaffIdentity,
   readMutationActorStaffIdentity
 } from "../staff/readCanonicalStaffDirectory";
-import { readMinistryAreas } from "../ministryAreas/ministryAreaCommands";
+import { projectMinistryAreas } from "../../domain/ministryAreas/projectMinistryAreas";
+import { MinistryAreaEventsRepository } from "../../repositories/ministryAreaEventsRepository";
 import { resolveTrustedMinistryLeadershipScope } from "../authorization/resolveTrustedMinistryLeadershipScope";
 import {
   canOverrideSixWeekPlanOwner
@@ -60,7 +61,6 @@ export type SixWeekFollowupCommandDependencies = {
   visitorExists?: (visitorId: string) => Promise<boolean>;
   readActor?: (actorId: string) => Promise<StaffIdentity | null>;
   readAssignee?: (staffId: string) => Promise<StaffIdentity | null>;
-  readAreas?: typeof readMinistryAreas;
   recordCareEvent?: SixWeekCareEventRecorder;
   readRegistrationConsent?: (
     visitorId: string
@@ -454,8 +454,7 @@ export async function startSixWeekVisitorFollowup(
 async function canAssignOwner(
   plan: SixWeekVisitorFollowupPlan,
   actor: StaffIdentity,
-  administrativeOverrideVerified: true | undefined,
-  readAreas = readMinistryAreas
+  administrativeOverrideVerified?: true
 ): Promise<(assignee: StaffIdentity) => boolean> {
   // Delegation uses the consent-authority writer. Preserve legacy ownership
   // permissions where the coordinated writer is disabled.
@@ -469,8 +468,9 @@ async function canAssignOwner(
     return assignee => assignee.staffId === actor.staffId;
   }
   if (authorityEnabled && plan.ownerStaffId === actor.staffId) {
+    const events = await new MinistryAreaEventsRepository().listEvents();
     const areas = resolveTrustedMinistryLeadershipScope(
-      actor.staffId, await readAreas()
+      actor.staffId, projectMinistryAreas(events)
     );
     return assignee => Boolean(assignee.ministryAreaId &&
       areas.includes(assignee.ministryAreaId));
@@ -540,7 +540,7 @@ export async function assignSixWeekFollowupOwner(
   }
 
   const canAssign = await canAssignOwner(
-    existing, actorResult.actor, input.administrativeOverrideVerified, dependencies.readAreas
+    existing, actorResult.actor, input.administrativeOverrideVerified
   );
   if (!canAssign(assignee)) {
     if (!existing.ownerStaffId) {

@@ -24,6 +24,8 @@ import { strict as assert } from "node:assert";
 import type { TransactionAction } from "@azure/data-tables";
 import { createIsolatedVisitorTestTable } from "./permanentVisitorIsolatedTestTable";
 import { createPermanentVisitorConsentRepository } from "../src/repositories/permanentVisitorConsentRepository";
+import { getTableClient } from "../src/functions/_shared/tableClient";
+import { MinistryAreaEventsRepository } from "../src/repositories/ministryAreaEventsRepository";
 import { SixWeekFollowupEventsRepository } from "../src/repositories/sixWeekFollowupEventsRepository";
 import { assignSixWeekFollowupOwner, recordSixWeekTaskOutcome } from "../src/services/followups/sixWeekVisitorFollowupCommands";
 import {
@@ -863,7 +865,7 @@ for (const scenario of [
           const leader = "synthetic-team-leader";
           const member = "synthetic-team-member";
           const other = "synthetic-other-team";
-          const team = "synthetic-team";
+          const team = `synthetic-team-${scenario}`;
           const assign = (
             actorId: string,
             ownerStaffId: string,
@@ -885,17 +887,7 @@ for (const scenario of [
               staffId: id,
               status: id === "synthetic-inactive" ? "inactive" : "active",
               ministryAreaId: id === member ? team : null
-            }),
-            readAreas: async () => [{
-              ministryAreaId: team,
-              displayName: "Synthetic team",
-              status: "active",
-              leaderStaffIds: [leader],
-              leaderStaffId: leader,
-              createdAt: stamp,
-              updatedAt: stamp,
-              lastEventId: "synthetic-team-created"
-            }]
+            })
           });
 
           assert.equal((await assign(leader, member)).status, 403);
@@ -904,6 +896,24 @@ for (const scenario of [
           assert.ok(initial.accepted);
           assert.equal(initial.plan.ownerStaffId, leader);
           assert.equal(initial.plan.tasks.length, 6);
+          assert.equal((await assign(leader, member)).status, 403);
+          if (scenario === "pastor_and_leader_delegation") {
+            await assert.rejects(
+              getTableClient("MinistryAreaEvents").listEntities().next(),
+              { statusCode: 404 }
+            );
+          }
+          const areas = new MinistryAreaEventsRepository();
+          const directory = await areas.readSnapshot();
+          assert.equal(await areas.appendIfVersion({
+            eventId: `${team}-created`,
+            ministryAreaId: team,
+            type: "ministryArea.created",
+            actorId: pastor,
+            occurredAt: stamp,
+            sequence: directory.revision + 1,
+            data: { displayName: "Synthetic team", leaderStaffIds: [leader] }
+          }, directory.version), true);
           assert.equal((await assign(leader, other)).status, 403);
           assert.equal((await assign(leader, member, planEvent.eventId)).status, 409);
 

@@ -37,6 +37,12 @@ Notes:
 - If STORAGE_CONNECTION_STRING is not set, the stale EMAIL index repair regression in smoke will be skipped.
 
 
+## Local-only dashboard token custody
+
+See [local custody contracts, configuration, limitations, and tests](docs/local-dashboard-token-custody.md).
+This emulator-only feature defaults off and always rejects `NODE_ENV=production`.
+Run `npm run test:dashboard-token-custody` for isolated Azurite validation.
+
 ## Azure Functions programming model (locked for stability)
 
 This repo is currently locked to the **classic** Azure Functions Node.js model:

@@ -12,6 +12,9 @@ import {
 import {
   requireAuthenticatedAdminStaffActorForFunction
 } from "../_shared/authenticatedAdminStaffActor";
+import {
+  requireAdminStaffActorForFunction
+} from "../_shared/adminStaffActor";
 
 export type GetStaffIdentityAuditDependencies = {
   authorizeActor?: typeof requireAuthenticatedAdminStaffActorForFunction;
@@ -42,13 +45,10 @@ async function executeGetStaffIdentityAudit(
   const requestId = getRequestId(req);
 
   try {
-    const authorizeActor =
-      dependencies.authorizeActor ??
-      requireAuthenticatedAdminStaffActorForFunction;
-    const auth = await authorizeActor(
-      req,
-      getEntraStaffAuthorizationConfiguration()
-    );
+    const configuration = getEntraStaffAuthorizationConfiguration();
+    const auth = dependencies.authorizeActor
+      ? await dependencies.authorizeActor(req, configuration)
+      : await requireAdminStaffActorForFunction(req);
 
     if (!auth.ok) {
       context.res = {

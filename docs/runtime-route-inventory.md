@@ -53,8 +53,8 @@ grant access or bypass consent checks.
 | GET | `/api/ministry-areas/{ministryAreaId}/overview` | Administrator-only, read-only descriptive view derived from canonical Ministry Area and Staff projections; not an authorization source | `HOPE_ADMIN_API_KEY` + active configured canonical administrator |
 | GET | `/api/ministry-areas/{ministryAreaId}/readiness` | Administrator-only read-only operational signal derived from canonical area-owned Staff, care, and six-week queue reads; membership and leadership do not grant authorization | `HOPE_ADMIN_API_KEY` + active configured canonical administrator |
 | GET | `/api/ministry-areas/{ministryAreaId}/recommended-action-worklist` | Administrator-only read-only safe records supporting the backend-authored recommendation, scoped to work owned by canonical Staff linked to the area | `HOPE_ADMIN_API_KEY` + active configured canonical administrator |
-| GET | `/api/staff-identities` | Canonical projected Staff Identity directory | `HOPE_API_KEY` |
-| GET | `/api/staff-identities/entra/{entraTenantId}/{entraObjectId}` | Canonical Staff Identity lookup by Entra binding | `HOPE_API_KEY` |
+| GET | `/api/staff-identities` | Canonical projected Staff Identity directory | `HOPE_API_KEY`; trusted ministry or administrator enforcement also requires a bearer token. Non-administrators receive active assignee IDs, names, roles and status only; full details require the administrator key and verified configured administrator. |
+| GET | `/api/staff-identities/entra/{entraTenantId}/{entraObjectId}` | Canonical Staff Identity lookup by Entra binding | `HOPE_API_KEY`; trusted ministry or administrator enforcement requires a verified bearer token matching the requested binding for minimal self-lookup, or the administrator key and verified configured administrator for administrative lookup. |
 | GET | `/api/staff-identities/{staffId}/audit` | Sanitized immutable Staff administration history | `HOPE_ADMIN_API_KEY` + active configured canonical administrator |
 | POST | `/api/staff-identities` | Create dynamic Staff Identity through immutable `staff.created` event | `HOPE_ADMIN_API_KEY` + active configured canonical administrator |
 | PATCH | `/api/staff-identities/{staffId}` | Update, rebind, deactivate, or reactivate Staff Identity through immutable events | `HOPE_ADMIN_API_KEY` + active configured canonical administrator |
@@ -71,6 +71,21 @@ grant access or bypass consent checks.
 | GET | `/api/legacy/export` | Legacy export | `HOPE_API_KEY` |
 | GET | `/api/dashboard/followups` | Dashboard followups/read model | `HOPE_API_KEY` |
 | GET | `/api/_protected/ping` | Protected auth probe | `HOPE_API_KEY` |
+
+When trusted ministry or administrator enforcement is enabled, routes using the
+shared administrator guard require both `HOPE_ADMIN_API_KEY` and a bearer token
+bound to an active canonical Staff identity in `HOPE_ADMIN_STAFF_IDS`. Supplied
+actor headers must match that identity. With both enforcement gates off, the
+legacy administrator-key and actor-header contract is unchanged.
+
+For sign-in, the dashboard must forward the backend API access token as
+`Authorization: Bearer <token>` on self-binding lookup and subsequent
+protected requests. The token must have the configured backend audience,
+permitted client and required delegated scope; an ID token is not a backend
+access token. Self-lookup returns only the Staff ID, display name, role and
+status. A pending result supports the separately authorized invitation
+activation flow; it does not grant ministry access. Administrative lookup
+also requires the administrator API key.
 
 ## Ops Tooling
 

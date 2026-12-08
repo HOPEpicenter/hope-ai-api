@@ -362,6 +362,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Ministry permission policy regressions failed" }
           npx --no-install ts-node tests/authorization/authenticatedAdminStaffActor.test.ts
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npx --no-install ts-node tests/authorization/staffAdministrationTrustedHttp.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npx --no-install ts-node tests/authorization/entraStaffAcceptanceHandoff.test.ts
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npx --no-install ts-node tests/authorization/getStaffIdentityAuditAuthenticated.test.ts

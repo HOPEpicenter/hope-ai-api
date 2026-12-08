@@ -4,6 +4,12 @@ import {
 import {
   requireAdminApiKeyForFunction
 } from "./adminApiKey";
+import {
+  getEntraSixWeekQueueAuthorizationConfiguration
+} from "../../config/entraSixWeekQueueAuthorization";
+import {
+  getEntraStaffAuthorizationConfiguration
+} from "../../config/entraStaffAuthorization";
 
 type CanonicalStaffReader = typeof readCanonicalStaffIdentity;
 
@@ -55,6 +61,35 @@ export async function requireAdminStaffActorForFunction(
 
   if (!apiKeyAuth.ok) {
     return apiKeyAuth;
+  }
+
+  const verificationConfiguration =
+    getEntraSixWeekQueueAuthorizationConfiguration();
+  const adminConfiguration = getEntraStaffAuthorizationConfiguration();
+  const ministryConfiguration = verificationConfiguration
+    ? {
+        enforcementEnabled: true,
+        verificationConfiguration,
+        administratorStaffIds: [...configuredAdministratorStaffIds()]
+      }
+    : null;
+  if (adminConfiguration.enforcementEnabled || ministryConfiguration) {
+    const { requireAuthenticatedAdminStaffActorForFunction } =
+      await import("./authenticatedAdminStaffActor");
+    let actorId: string | undefined;
+    for (const configuration of [adminConfiguration, ministryConfiguration]) {
+      if (!configuration?.enforcementEnabled) continue;
+      const result = await requireAuthenticatedAdminStaffActorForFunction(req, configuration);
+      if (!result.ok) return result;
+      if (actorId && actorId !== result.actorId) {
+        return { ok: false, status: 403, body: { ok: false, error: "Unauthorized" } };
+      }
+      actorId = result.actorId;
+    }
+    if (!actorId) {
+      return { ok: false, status: 403, body: { ok: false, error: "Unauthorized" } };
+    }
+    return { ok: true, actorId };
   }
 
   const administratorStaffIds = configuredAdministratorStaffIds();

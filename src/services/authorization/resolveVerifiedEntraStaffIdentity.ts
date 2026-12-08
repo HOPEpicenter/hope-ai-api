@@ -76,6 +76,11 @@ export async function resolveVerifiedEntraStaffIdentity(
   if (staff.status !== "active") {
     throw new Error("Matching canonical staff identity is not active");
   }
+  if (typeof staff.staffId !== "string" || !staff.staffId.trim() ||
+      staff.staffId !== staff.staffId.trim() ||
+      staffDirectory.filter(item => item?.staffId === staff.staffId).length !== 1) {
+    throw new Error("Matching canonical staff ID is invalid or ambiguous");
+  }
 
   return {
     staffId: staff.staffId,

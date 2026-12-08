@@ -77,6 +77,7 @@ export type FunctionFormationProfileEntity = {
   stageReason?: string;
   stageEventId?: string;
   assignedTo?: string | null;
+  responsibleMinistryAreaId?: string;
   lastEventType?: string;
   lastEventAt?: string;
   lastActorId?: string | null;
@@ -611,6 +612,7 @@ async function applyFormationEventToProfile(params: {
       }
     }
 
+    const previousAssignedAt = profile.lastFollowupAssignedAt;
     formationMutationDispatchers.FOLLOWUP_ASSIGNED({
       type,
       profile,
@@ -618,11 +620,18 @@ async function applyFormationEventToProfile(params: {
       occurredAtIso: occurredAt,
       eventId
     });
+    if ((!previousAssignedAt || occurredAt >= previousAssignedAt) &&
+        profile.assignedTo === assigneeId) {
+      profile.responsibleMinistryAreaId =
+        typeof data.responsibleMinistryAreaId === "string"
+          ? data.responsibleMinistryAreaId : "";
+    }
   }
 
   if (type === "FOLLOWUP_UNASSIGNED") {
     if (shouldAdvance) {
       profile.assignedTo = null;
+      profile.responsibleMinistryAreaId = "";
     }
   }
 
@@ -880,15 +889,18 @@ export async function recordCommittedStaffCareAssignment(
       actorId: assignment.actorId
     }),
     data: {
-      assigneeId: assignment.assigneeId
+      assigneeId: assignment.assigneeId,
+      ...(assignment.responsibleMinistryAreaId !== undefined
+        ? { responsibleMinistryAreaId: assignment.responsibleMinistryAreaId } : {})
     }
   };
 
   const synchronized =
     await recordFormationEventV1Internal(expected, true);
 
-  if (synchronized.profile.assignedTo !==
-      assignment.assigneeId) {
+  if (synchronized.profile.assignedTo !== assignment.assigneeId ||
+      (synchronized.profile.responsibleMinistryAreaId || undefined) !==
+        assignment.responsibleMinistryAreaId) {
     throw new Error(
       "Committed Care assignment projection requires reconciliation"
     );
@@ -1065,6 +1077,8 @@ export async function mayExposeCommittedCareAssignment(
 
   if (assignment.occurredAt !== latest.occurredAt ||
       assignment.assigneeId !== profile.assignedTo ||
+      (profile.responsibleMinistryAreaId || undefined) !==
+        assignment.responsibleMinistryAreaId ||
       assignment.occurredAt !== profile.lastFollowupAssignedAt ||
       assignment.expectedRevision !== initial.state.revision) {
     return false;
@@ -1099,7 +1113,9 @@ export async function mayExposeCommittedCareAssignment(
       actorId: assignment.actorId
     }),
     data: {
-      assigneeId: assignment.assigneeId
+      assigneeId: assignment.assigneeId,
+      ...(assignment.responsibleMinistryAreaId !== undefined
+        ? { responsibleMinistryAreaId: assignment.responsibleMinistryAreaId } : {})
     }
   };
 
@@ -1857,6 +1873,7 @@ export async function listFormationProfiles(
     "stageReason",
     "stageEventId",
     "assignedTo",
+    "responsibleMinistryAreaId",
     "lastEventType",
     "lastEventAt",
     "updatedAt",
@@ -1890,6 +1907,7 @@ export async function listFormationProfiles(
       stageReason: entity.stageReason,
       stageEventId: entity.stageEventId,
       assignedTo: entity.assignedTo,
+      responsibleMinistryAreaId: entity.responsibleMinistryAreaId,
       lastEventType: entity.lastEventType,
       lastEventAt: entity.lastEventAt,
       updatedAt: entity.updatedAt,

@@ -303,6 +303,7 @@ export function createPermanentVisitorConsentRepository(
     actorId: string;
     assigneeId: string;
     expectedRevision: number;
+    responsibleMinistryAreaId?: string;
   };
 
   type CommittedCareAssignment = CareAssignment & {
@@ -331,14 +332,18 @@ export function createPermanentVisitorConsentRepository(
     const v = record(input);
 
     if (!v || !exact(v, [
-      "operationId", "actorId", "assigneeId", "expectedRevision"
+      "operationId", "actorId", "assigneeId", "expectedRevision",
+      ...(Object.prototype.hasOwnProperty.call(v, "responsibleMinistryAreaId")
+        ? ["responsibleMinistryAreaId"] : [])
     ]) ||
         !validId(v.operationId) ||
         !validId(v.actorId) ||
         !validId(v.assigneeId) ||
         v.actorId === PUBLIC_VISITOR_SYSTEM_ORIGIN ||
         v.assigneeId === PUBLIC_VISITOR_SYSTEM_ORIGIN ||
-        !revision(v.expectedRevision)) {
+        !revision(v.expectedRevision) ||
+        (Object.prototype.hasOwnProperty.call(v, "responsibleMinistryAreaId") &&
+         !validId(v.responsibleMinistryAreaId))) {
       return null;
     }
 
@@ -346,7 +351,10 @@ export function createPermanentVisitorConsentRepository(
       operationId: v.operationId,
       actorId: v.actorId,
       assigneeId: v.assigneeId,
-      expectedRevision: v.expectedRevision
+      expectedRevision: v.expectedRevision,
+      ...(validId(v.responsibleMinistryAreaId)
+        ? { responsibleMinistryAreaId: v.responsibleMinistryAreaId }
+        : {})
     };
   }
 
@@ -462,7 +470,10 @@ export function createPermanentVisitorConsentRepository(
           operationId: observed.assignment.operationId,
           actorId: observed.assignment.actorId,
           assigneeId: observed.assignment.assigneeId,
-          expectedRevision: observed.assignment.expectedRevision
+          expectedRevision: observed.assignment.expectedRevision,
+          ...(observed.assignment.responsibleMinistryAreaId !== undefined
+            ? { responsibleMinistryAreaId: observed.assignment.responsibleMinistryAreaId }
+            : {})
         });
 
         if (!stored || json(stored) !== json(command)) {

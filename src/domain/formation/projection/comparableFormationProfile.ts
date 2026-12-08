@@ -5,6 +5,7 @@ export type ComparableFormationProfile = {
   stageReason?: string | null;
   stageEventId?: string | null;
   assignedTo?: string | null;
+  responsibleMinistryAreaId?: string | null;
   lastEventType?: string | null;
   lastEventAt?: string | null;
   lastEventId?: string | null;
@@ -39,6 +40,7 @@ export function toComparableFormationProfileState(
     stageReason: profile.stageReason ?? null,
     stageEventId: profile.stageEventId ?? null,
     assignedTo: profile.assignedTo ?? null,
+    responsibleMinistryAreaId: profile.responsibleMinistryAreaId ?? null,
     lastEventType: profile.lastEventType ?? null,
     lastEventAt: profile.lastEventAt ?? null,
     lastEventId: profile.lastEventId ?? null,

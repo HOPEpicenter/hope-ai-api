@@ -22,24 +22,29 @@ function usable(actor: MinistryAuthorizationContextV1): boolean {
     ["staff", "ministry_leader"].includes(actor.role);
 }
 
-/** Only an exact current, consent-protected Care assignment is evidence.
- * An owner ministry affiliation or an unrelated Six-Week plan is not a
- * responsible Care area. Never return rich dashboard risk or notes here.
- */
+/** Only an exact current, consent-protected Care assignment is evidence. */
 async function verifiedInput(actor: MinistryAuthorizationContextV1,
   profile: FunctionFormationProfileEntity, deps: ScopedCareDependencies) {
   const id = profile.visitorId;
   if (!usable(actor) || typeof id !== "string" || !id || id.trim() !== id ||
       profile.partitionKey !== "VISITOR" || profile.rowKey !== id ||
-      profile.assignedTo !== actor.verifiedStaffId || isConfiguredSyntheticVisitorId(id) ||
+      typeof profile.assignedTo !== "string" ||
+      !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(profile.assignedTo) ||
+      isConfiguredSyntheticVisitorId(id) ||
       isTerminalFollowupOutcome(profile.lastFollowupOutcome)) return null;
+  const individual = profile.assignedTo === actor.verifiedStaffId;
+  const area = profile.responsibleMinistryAreaId;
+  const led = actor.role === "ministry_leader" &&
+    typeof area === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(area) &&
+    Array.isArray(actor.ledMinistryAreaIds) && actor.ledMinistryAreaIds.includes(area);
+  if (!individual && !led) return null;
   const at = profile.lastFollowupAssignedAt;
   if (typeof at !== "string" || !Number.isFinite(Date.parse(at)) ||
       new Date(at).toISOString() !== at) return null;
   if (!(await (deps.verifyAssignment ?? mayExposeCommittedCareAssignment)(profile))) return null;
   const visitor = await (deps.readVisitor ?? getVisitorById)(id);
   if (!visitor || visitor.visitorId !== id || isSyntheticVisitorRecord(visitor)) return null;
-  return { visitorId: id, assignedTo: actor.verifiedStaffId,
+  return { visitorId: id, assignedTo: profile.assignedTo,
     lastFollowupOutcome: "needs_care", lastFollowupOutcomeAt: at };
 }
 

@@ -812,7 +812,8 @@ async function run(): Promise<void> {
     }));
     async function people(roleLabel: string, accessToken: string | null,
         visitorId: string | null, express = false, limit = "1", options: {
-          duplicate?: boolean; failure?: boolean; inactive?: boolean; spoof?: boolean
+          duplicate?: boolean; failure?: boolean; inactive?: boolean; spoof?: boolean;
+          areaRecords?: CanonicalMinistryArea[]
         } = {}) {
       const reads: string[] = [];
       let listReads = 0;
@@ -820,7 +821,7 @@ async function run(): Promise<void> {
       const identity = { resolveSigningKey, readStaffDirectory: async () => [staff({
         roleLabel, status: options.inactive ? "inactive" : "active"
       })],
-        readMinistryAreas: async () => areas };
+        readMinistryAreas: async () => options.areaRecords ?? areas };
       const scope = { repository: {
         listAll: async () => { scopeReads++; return events; },
         listByVisitor: async (id: string) => { scopeReads++; return events.filter(event => event.visitorId === id); }
@@ -854,7 +855,7 @@ async function run(): Promise<void> {
           ...(accessToken ? { authorization: `Bearer ${accessToken}` } : {}),
           ...(options.spoof ? { "x-hope-staff-actor-id": "another-staff" } : {}) },
         params: { id: visitorId, visitorId },
-        query: { limit, role: "pastor", staffId: "another-staff", assignedVisitorIds: "queue-other" }
+        query: { limit, role: "pastor", staffId: "another-staff", assignedVisitorIds: "queue-other", ledMinistryAreaIds: "led-area" }
       };
       const context: any = { log: { error: () => undefined } };
       if (express) {
@@ -936,6 +937,22 @@ async function run(): Promise<void> {
         assert.equal(denied.scopeReads, 0);
         assert.equal(denied.listReads, 0);
       }
+    }
+    directoryCareProfiles.push({
+      partitionKey: "VISITOR", rowKey: "directory-led-care", visitorId: "directory-led-care",
+      assignedTo: "another-staff", responsibleMinistryAreaId: "led-area",
+      lastFollowupAssignedAt: directoryCareStamp
+    });
+    for (const express of [false, true]) {
+      const leaderDirectory = await people("Ministry Leader", valid, null, express, "20");
+      assert(leaderDirectory.response.body.items.some((item: { visitorId: string }) => item.visitorId === "directory-led-care"));
+      const leaderDetail = await people("Ministry Leader", valid, "directory-led-care", express);
+      assert.equal(leaderDetail.response.status, 200);
+      const person = express ? leaderDetail.response.body : leaderDetail.response.body.visitor;
+      assert.equal(person.email, undefined);
+      assert.equal((await people("Staff", valid, "directory-led-care", express)).response.status, 404);
+      assert.equal((await people("Ministry Leader", valid, "directory-led-care", express, "1",
+        { areaRecords: [area("led-area", { leaderStaffIds: [] })] })).response.status, 404);
     }
 
     async function compositeRead(roleLabel: string, accessToken: string | null, spoof = false) {
@@ -1106,15 +1123,16 @@ async function run(): Promise<void> {
       ...(id === "care-terminal" ? { lastFollowupOutcome: "closed", lastFollowupOutcomeAt: careStamp } : {})
     }));
     async function careRead(kind: "list" | "detail" | "summary" | "export", roleLabel: string,
-        accessToken: string | null, id = "care-own", spoof = false, cursor?: string) {
+        accessToken: string | null, id = "care-own", spoof = false, cursor?: string,
+        areaRecords: CanonicalMinistryArea[] = areas) {
       const calls = { pages: 0, profiles: 0, receipts: [] as string[], visitors: [] as string[] };
       const identity = { resolveSigningKey, readStaffDirectory: async () => [staff({ roleLabel })],
-        readMinistryAreas: async () => areas };
+        readMinistryAreas: async () => areaRecords };
       const scope = {
         listPage: async () => { calls.pages++; return { items: careProfiles, cursor: null }; },
         readProfile: async (visitorId: string) => { calls.profiles++; return careProfiles.find(x => x.visitorId === visitorId) ?? null; },
         verifyAssignment: async (profile: FunctionFormationProfileEntity) => {
-          calls.receipts.push(profile.visitorId); return profile.visitorId !== "care-unverified";
+          calls.receipts.push(profile.visitorId); return !["care-unverified", "care-area-unverified"].includes(profile.visitorId);
         },
         readVisitor: async (visitorId: string) => {
           calls.visitors.push(visitorId);
@@ -1123,7 +1141,8 @@ async function run(): Promise<void> {
             createdAt: careStamp, updatedAt: careStamp };
         }
       };
-      const req: any = { params: { visitorId: id }, query: { limit: "1", ...(cursor ? { cursor } : {}) },
+      const req: any = { params: { visitorId: id }, query: { limit: "1", responsibleMinistryAreaId: "led-area",
+        ledMinistryAreaIds: "led-area", ...(cursor ? { cursor } : {}) },
         headers: { "x-api-key": settings.HOPE_API_KEY,
           ...(accessToken ? { authorization: `Bearer ${accessToken}` } : {}),
           ...(spoof ? { "x-hope-staff-actor-id": "another-staff" } : {}) } };
@@ -1159,6 +1178,34 @@ async function run(): Promise<void> {
       assert.equal((await careRead("export", role, valid)).response.status, 403);
       assert.equal((await careRead("list", role, valid, "care-own", false, "care-other")).response.status, 400);
     }
+    for (const [id, areaId] of [
+      ["care-led", "led-area"], ["care-cross-area", "other-area"],
+      ["care-inactive-area", "inactive-area"], ["care-duplicate-area", "ambiguous-area"],
+      ["care-malformed-area", " led-area"], ["care-no-area", ""],
+      ["care-area-unverified", "led-area"]
+    ]) {
+      careProfiles.push({
+        partitionKey: "VISITOR", rowKey: id, visitorId: id, assignedTo: "another-staff",
+        responsibleMinistryAreaId: areaId, lastFollowupAssignedAt: careStamp
+      });
+    }
+    const ledList = await careRead("list", "Ministry Leader", valid);
+    assert.equal(ledList.response.body.summary.totalCandidates, 3);
+    assert.equal((await careRead("summary", "Ministry Leader", valid)).response.body.summary.totalCandidates, 3);
+    const ledCareDetail = await careRead("detail", "Ministry Leader", valid, "care-led");
+    assert.equal(ledCareDetail.response.status, 200);
+    assert(!JSON.stringify(ledCareDetail.response.body).includes("Synthetic private notes"));
+    assert(!JSON.stringify(ledCareDetail.response.body).includes("sample@example.org"));
+    assert.equal((await careRead("detail", "Staff", valid, "care-led")).response.status, 404);
+    for (const id of ["care-cross-area", "care-inactive-area", "care-duplicate-area", "care-malformed-area", "care-no-area", "care-area-unverified"]) {
+      assert.equal((await careRead("detail", "Ministry Leader", valid, id)).response.status, 404, id);
+    }
+    assert.equal((await careRead("detail", "Ministry Leader", valid, "care-led", false, undefined,
+      [area("led-area", { leaderStaffIds: [] })])).response.status, 404);
+    assert.equal((await careRead("detail", "Ministry Leader", valid, "care-led", false, undefined,
+      [area("led-area", { status: "inactive" })])).response.status, 404);
+    assert.equal((await careRead("detail", "Ministry Leader", valid, "care-led", false, undefined,
+      [area("led-area"), area("led-area")])).response.status, 404);
     for (const kind of ["list", "detail", "summary", "export"] as const) {
       for (const denied of [await careRead(kind, "Admin", valid), await careRead(kind, "Pastor", null),
         await careRead(kind, "Pastor", valid, "care-own", true)]) {
@@ -1179,26 +1226,40 @@ async function run(): Promise<void> {
       async function careMutation(kind: "assign" | "unassign" | "bulkAssign" | "bulkUnassign",
           roleLabel: string, accessToken: string | null, options: {
             spoof?: boolean; disabled?: boolean; stale?: boolean; inactiveTarget?: boolean;
-            invalidOperation?: boolean; duplicate?: boolean; mismatch?: boolean
+            invalidOperation?: boolean; duplicate?: boolean; mismatch?: boolean;
+            areaId?: string; areaRecords?: CanonicalMinistryArea[];
+            legacyAllowed?: boolean; legacyHeader?: boolean
           } = {}) {
         const calls = { legacy: 0, visitor: 0, reads: 0, writes: 0, sync: 0, verify: 0, removals: 0, bulk: 0 };
         const actorId = "synthetic-staff-1", assignedTo = "target-staff", visitorId = "care-own";
         const identity = { resolveSigningKey, readStaffDirectory: async () => [
           staff({ roleLabel }), staff({ staffId: assignedTo, roleLabel: "Staff", status: options.inactiveTarget ? "inactive" : "active",
             entraTenantId: null, entraObjectId: null })
-        ], readMinistryAreas: async () => areas };
+        ], readMinistryAreas: async () => options.areaRecords ?? areas };
         const req: any = { params: { visitorId }, body: { assignedTo, visitorIds: [visitorId],
           eventId: options.invalidOperation ? "invalid" : operationId, expectedConsentRevision: 1,
-          actorId: "spoofed-body", role: "pastor" },
+          actorId: "spoofed-body", role: "pastor",
+          ...(options.areaId !== undefined ? { responsibleMinistryAreaId: options.areaId } : {}) },
           headers: { "x-api-key": settings.HOPE_API_KEY,
             ...(accessToken ? { authorization: `Bearer ${accessToken}` } : {}),
+            ...(options.legacyHeader ? { "x-hope-staff-actor-id": actorId } : {}),
             ...(options.spoof ? { "x-hope-staff-actor-id": "another-staff" } : {}) } };
         const context: any = { log: { warn: () => undefined, error: () => undefined } };
         const legacy = async () => { calls.legacy++; throw new Error("Legacy fallback"); };
+        const legacyActor = async () => {
+          if (!options.legacyAllowed) return legacy();
+          calls.legacy++;
+          return { ok: true as const, actor: staff({ roleLabel: "Pastor" }) };
+        };
+        const legacyAssignee = async () => {
+          if (!options.legacyAllowed) return legacy();
+          calls.legacy++;
+          return { ok: true as const, assignee: staff({ staffId: assignedTo, roleLabel: "Pastor" }) };
+        };
         const getVisitor = async (id: string) => { calls.visitor++; return { visitorId: id, name: "Sample Person", createdAt: careStamp, updatedAt: careStamp }; };
         if (kind === "assign") {
           await postCareCandidateAssign(context, req, {
-            identity, requireActor: legacy, requireAssignee: legacy, getVisitor,
+            identity, requireActor: legacyActor, requireAssignee: legacyAssignee, getVisitor,
             protectedRepository: {
               read: async () => { calls.reads++; return { status: "ready", state: {
                 version: 1, revision: options.stale ? 2 : 1, effective: "granted", pending: null, evidenceId: "synthetic-evidence"
@@ -1206,16 +1267,19 @@ async function run(): Promise<void> {
               appendStaffCareAssignment: async (id, command) => {
                 calls.writes++;
                 assert.equal(id, visitorId);
-                assert.deepEqual(command, { operationId, actorId, assigneeId: assignedTo, expectedRevision: 1 });
+                assert.deepEqual(command, { operationId, actorId, assigneeId: assignedTo, expectedRevision: 1,
+                  ...(options.areaId !== undefined ? { responsibleMinistryAreaId: options.areaId } : {}) });
                 return { status: "committed", assignment: { visitorId, operationId, actorId,
-                  assigneeId: assignedTo, expectedRevision: 1, occurredAt: careStamp, consentOperationId: "synthetic-consent" } };
+                  assigneeId: assignedTo, expectedRevision: 1, occurredAt: careStamp, consentOperationId: "synthetic-consent",
+                  ...(options.areaId !== undefined ? { responsibleMinistryAreaId: options.areaId } : {}) } };
               }
             },
             synchronizeAssignment: async (id, op) => {
               calls.sync++; assert.equal(id, visitorId); assert.equal(op, operationId);
               return { accepted: true, id: op, visitorId, type: "FOLLOWUP_ASSIGNED", occurredAt: careStamp, rowKey: op,
                 profile: { partitionKey: "VISITOR", rowKey: visitorId, visitorId,
-                  assignedTo: options.mismatch ? "another-staff" : assignedTo, lastFollowupAssignedAt: careStamp } };
+                  assignedTo: options.mismatch ? "another-staff" : assignedTo, lastFollowupAssignedAt: careStamp,
+                  ...(options.areaId !== undefined ? { responsibleMinistryAreaId: options.areaId } : {}) } };
             },
             verifyAssignment: async () => { calls.verify++; return true; }
           });
@@ -1248,6 +1312,52 @@ async function run(): Promise<void> {
       assert.equal(assigned.calls.sync, 1);
       assert.equal(assigned.calls.verify, 1);
       assert.equal(assigned.calls.legacy, 0);
+      const areaAssigned = await careMutation("assign", "Pastor", valid, { areaId: "led-area" });
+      assert.equal(areaAssigned.response.status, 200);
+      assert.equal(areaAssigned.calls.writes, 1);
+      assert.equal(areaAssigned.calls.sync, 1);
+      for (const [role, accessToken] of [
+        ["Ministry Leader", valid], ["Staff", valid], ["Pastor", null],
+        ["Pastor", "invalid.token.value"]
+      ] as const) {
+        const denied = await careMutation("assign", role, accessToken, { areaId: "led-area" });
+        assert([401, 403].includes(denied.response.status));
+        assert.equal(Object.values(denied.calls).reduce((sum, count) => sum + count, 0), 0);
+      }
+      process.env.FEATURE_ENTRA_SIX_WEEK_QUEUE_AUTHORIZATION = "false";
+      try {
+        for (const legacyHeader of [false, true]) {
+          const denied = await careMutation("assign", "Pastor", null,
+            { areaId: "led-area", legacyAllowed: true, legacyHeader });
+          assert.equal(denied.response.status, 403);
+          assert.equal(Object.values(denied.calls).reduce((sum, count) => sum + count, 0), 0);
+        }
+        const legacyAssignment = await careMutation("assign", "Pastor", null,
+          { legacyAllowed: true, legacyHeader: true });
+        assert.equal(legacyAssignment.response.status, 200);
+        assert.equal(legacyAssignment.calls.legacy, 2);
+        assert.equal(legacyAssignment.calls.writes, 1);
+        assert.equal(legacyAssignment.calls.sync, 1);
+      } finally {
+        process.env.FEATURE_ENTRA_SIX_WEEK_QUEUE_AUTHORIZATION = settings.FEATURE_ENTRA_SIX_WEEK_QUEUE_AUTHORIZATION;
+      }
+      process.env.FEATURE_ENTRA_SIX_WEEK_QUEUE_AUTHORIZATION = "invalid";
+      try {
+        const denied = await careMutation("assign", "Pastor", valid, { areaId: "led-area", legacyAllowed: true });
+        assert.equal(denied.response.status, 500);
+        assert.equal(Object.values(denied.calls).reduce((sum, count) => sum + count, 0), 0);
+      } finally {
+        process.env.FEATURE_ENTRA_SIX_WEEK_QUEUE_AUTHORIZATION = settings.FEATURE_ENTRA_SIX_WEEK_QUEUE_AUTHORIZATION;
+      }
+      for (const options of [
+        { areaId: "inactive-area" }, { areaId: "ambiguous-area" },
+        { areaId: "missing-area" }, { areaId: " led-area" },
+        { areaId: "led-area", areaRecords: [area("led-area"), area(" led-area")] }
+      ]) {
+        const denied = await careMutation("assign", "Pastor", valid, options);
+        assert.equal(denied.response.status, 400);
+        assert.equal(denied.calls.writes, 0);
+      }
       for (const [options, status] of [[{ stale: true }, 409], [{ inactiveTarget: true }, 400], [{ invalidOperation: true }, 400]] as const) {
         const denied = await careMutation("assign", "Pastor", valid, options);
         assert.equal(denied.response.status, status);
@@ -1278,6 +1388,9 @@ async function run(): Promise<void> {
       const unavailable = await careMutation("assign", "Pastor", valid);
       assert.equal(unavailable.response.status, 503);
       assert.equal(unavailable.calls.writes, 0);
+      const unavailableArea = await careMutation("assign", "Pastor", valid, { areaId: "led-area" });
+      assert.equal(unavailableArea.response.status, 503);
+      assert.equal(Object.values(unavailableArea.calls).reduce((sum, count) => sum + count, 0), 0);
     } finally {
       if (oldCare === undefined) delete process.env.FEATURE_PERMANENT_VISITOR_CARE_ASSIGNMENT;
       else process.env.FEATURE_PERMANENT_VISITOR_CARE_ASSIGNMENT = oldCare;

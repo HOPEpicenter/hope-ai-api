@@ -42,6 +42,7 @@ test("atomic pastoral care assignment commits exact historical evidence", () =>
     const pendingId = "synthetic-care-pending";
     const racingId = "synthetic-care-racing";
     const recoveryId = "synthetic-care-recovery";
+    const areaVisitorId = "synthetic-care-area";
 
     const command = {
       operationId: "synthetic-care-assignment",
@@ -51,7 +52,7 @@ test("atomic pastoral care assignment commits exact historical evidence", () =>
     };
 
     for (const target of [
-      visitorId, declinedId, pendingId, racingId, recoveryId
+      visitorId, declinedId, pendingId, racingId, recoveryId, areaVisitorId
     ]) {
       assert.equal((await authority.apply(target, {
         kind: "new_profile",
@@ -140,6 +141,18 @@ test("atomic pastoral care assignment commits exact historical evidence", () =>
         assigneeId: "synthetic-different-owner"
       }
     )).status, "conflict");
+    const areaCommand = { ...command, responsibleMinistryAreaId: "synthetic-area" };
+    const areaAssignment = await authority.appendStaffCareAssignment(areaVisitorId, areaCommand);
+    assert.equal(areaAssignment.status, "committed");
+    assert.equal((await authority.appendStaffCareAssignment(areaVisitorId, areaCommand)).status, "replayed");
+    assert.equal((await authority.appendStaffCareAssignment(areaVisitorId,
+      { ...areaCommand, responsibleMinistryAreaId: "different-area" })).status, "conflict");
+    assert.equal((await authority.appendStaffCareAssignment(areaVisitorId, command)).status, "conflict");
+    const areaEvidence = await authority.readCommittedCareAssignment(areaVisitorId, command.operationId);
+    assert.equal(areaEvidence.status, "found");
+    if (areaEvidence.status !== "found") throw Error("Missing area receipt");
+    assert.equal(areaEvidence.assignment.responsibleMinistryAreaId, "synthetic-area");
+    assert.equal((await authority.appendStaffCareAssignment(visitorId, areaCommand)).status, "conflict");
 
     console.log("EXACT_CARE_ASSIGNMENT_PERSISTED=True");
     console.log("CARE_ASSIGNMENT_REPLAY_AND_CONFLICT_VERIFIED=True");
@@ -222,7 +235,9 @@ test("committed Care assignment synchronizes and preserves newer ownership", asy
     getFormationEventsTableClient,
     getFormationProfilesTableClient,
     getFormationProfileByVisitorId,
-    recordCommittedStaffCareAssignment
+    recordCommittedStaffCareAssignment,
+    mayExposeCommittedCareAssignment,
+    listFormationProfiles
   } = await import("../src/functions/_shared/formation");
 
   const { GlobalTimelineRepository } =
@@ -255,15 +270,17 @@ test("committed Care assignment synchronizes and preserves newer ownership", asy
     const visitorId = "synthetic-care-projection";
     const recoveryId = "synthetic-care-projection-recovery";
     const releasedId = "synthetic-care-projection-released";
+    const legacyId = "synthetic-care-projection-legacy";
 
     const command = {
       operationId: "synthetic-care-projection-command",
       actorId: "synthetic-authorized-staff",
       assigneeId: "synthetic-care-owner",
-      expectedRevision: 1
+      expectedRevision: 1,
+      responsibleMinistryAreaId: "synthetic-area"
     };
 
-    async function prepare(target: string) {
+    async function prepare(target: string, assignmentCommand: object = command) {
       await profiles.createEntity({
         partitionKey: "VISITOR",
         rowKey: target,
@@ -278,7 +295,7 @@ test("committed Care assignment synchronizes and preserves newer ownership", asy
       })).status, "committed");
 
       const result = await authority.appendStaffCareAssignment(
-        target, command
+        target, assignmentCommand
       );
 
       if (result.status !== "committed") {
@@ -320,12 +337,26 @@ test("committed Care assignment synchronizes and preserves newer ownership", asy
 
     assert.equal(first.accepted, true);
     assert.equal(first.profile.assignedTo, command.assigneeId);
+    assert.equal(first.profile.responsibleMinistryAreaId, command.responsibleMinistryAreaId);
 
     const persisted = await getFormationProfileByVisitorId(
       profiles, visitorId
     );
 
     assert.equal(persisted?.assignedTo, command.assigneeId);
+    assert.equal(persisted?.responsibleMinistryAreaId, command.responsibleMinistryAreaId);
+    assert.equal((await listFormationProfiles(profiles, { limit: 200 })).items
+      .find(profile => profile.visitorId === visitorId)?.responsibleMinistryAreaId, command.responsibleMinistryAreaId);
+    const oldFlag = process.env.FEATURE_PERMANENT_VISITOR_CARE_ASSIGNMENT;
+    process.env.FEATURE_PERMANENT_VISITOR_CARE_ASSIGNMENT = "true";
+    try {
+      assert.equal(await mayExposeCommittedCareAssignment(first.profile), true);
+      assert.equal(await mayExposeCommittedCareAssignment({ ...first.profile, responsibleMinistryAreaId: "different-area" }), false);
+      assert.equal(await mayExposeCommittedCareAssignment({ ...first.profile, responsibleMinistryAreaId: "" }), false);
+    } finally {
+      if (oldFlag === undefined) delete process.env.FEATURE_PERMANENT_VISITOR_CARE_ASSIGNMENT;
+      else process.env.FEATURE_PERMANENT_VISITOR_CARE_ASSIGNMENT = oldFlag;
+    }
     assert.equal((await careEvents(visitorId)).length, 1);
 
     const replay = await recordCommittedStaffCareAssignment(
@@ -335,6 +366,17 @@ test("committed Care assignment synchronizes and preserves newer ownership", asy
     assert.equal(replay.accepted, false);
     assert.equal(replay.id, first.id);
     assert.equal((await careEvents(visitorId)).length, 1);
+    const { responsibleMinistryAreaId: _area, ...legacyCommand } = command;
+    await prepare(legacyId, legacyCommand);
+    const legacy = await recordCommittedStaffCareAssignment(legacyId, command.operationId);
+    assert.equal(legacy.profile.responsibleMinistryAreaId, "");
+    process.env.FEATURE_PERMANENT_VISITOR_CARE_ASSIGNMENT = "true";
+    try {
+      assert.equal(await mayExposeCommittedCareAssignment(legacy.profile), true);
+    } finally {
+      if (oldFlag === undefined) delete process.env.FEATURE_PERMANENT_VISITOR_CARE_ASSIGNMENT;
+      else process.env.FEATURE_PERMANENT_VISITOR_CARE_ASSIGNMENT = oldFlag;
+    }
 
     const timeline = await new GlobalTimelineRepository().read(100);
 
@@ -419,6 +461,20 @@ test("committed Care assignment synchronizes and preserves newer ownership", asy
 
     console.log("PROFILE_ETAG_CONFLICT_PROTECTED=True");
     console.log("INTERRUPTED_PROJECTION_RECOVERED=True");
+    const supersedingAt = new Date(Date.parse(recovered.occurredAt) + 1000).toISOString();
+    await care.createEntity({
+      partitionKey: recoveryId, rowKey: `${supersedingAt}__synthetic-new-release`,
+      visitorId: recoveryId, type: "FOLLOWUP_UNASSIGNED", occurredAt: supersedingAt,
+      recordedAt: supersedingAt, idempotencyKey: "synthetic-new-release",
+      channel: "api", summary: "FOLLOWUP_UNASSIGNED", metadata: "{}"
+    });
+    process.env.FEATURE_PERMANENT_VISITOR_CARE_ASSIGNMENT = "true";
+    try {
+      assert.equal(await mayExposeCommittedCareAssignment(recovered.profile), false);
+    } finally {
+      if (oldFlag === undefined) delete process.env.FEATURE_PERMANENT_VISITOR_CARE_ASSIGNMENT;
+      else process.env.FEATURE_PERMANENT_VISITOR_CARE_ASSIGNMENT = oldFlag;
+    }
 
     const older = await prepare(releasedId);
 
@@ -483,6 +539,13 @@ test("committed Care assignment synchronizes and preserves newer ownership", asy
     assert.equal((await authority.apply(
       visitorId, no(1)
     )).status, "committed");
+    process.env.FEATURE_PERMANENT_VISITOR_CARE_ASSIGNMENT = "true";
+    try {
+      assert.equal(await mayExposeCommittedCareAssignment(first.profile), false);
+    } finally {
+      if (oldFlag === undefined) delete process.env.FEATURE_PERMANENT_VISITOR_CARE_ASSIGNMENT;
+      else process.env.FEATURE_PERMANENT_VISITOR_CARE_ASSIGNMENT = oldFlag;
+    }
 
     const blocked = await authority.appendStaffCareAssignment(
       visitorId, {

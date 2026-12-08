@@ -60,6 +60,26 @@ without duplicates; Care-only visibility does not grant registration-history,
 contact, Person360, or mutation access. Pastoral and gate-off behavior is
 unchanged. Unavailable scope evidence fails closed.
 
+### Care responsible ministry area
+
+Protected Care assignment requests may include `responsibleMinistryAreaId`,
+identifying one unique active canonical ministry area. Area-bound assignments
+require an authenticated Pastor through trusted enforcement and the enabled
+protected Care writer; legacy header authorization cannot create them.
+The area is recorded in
+the protected assignment receipt and verified against the current formation
+projection; changing it requires a new assignment operation. Receipts without
+an area remain valid for individual assignment, but never establish area-wide
+visibility. Historical records are not automatically assigned an area.
+
+With trusted enforcement enabled, Ministry Leaders may read limited Care
+information and basic People Directory identity for verified current
+assignments in their currently led areas, as well as their own assignments.
+Staff remain limited to their own assignments. Care assignment, reassignment
+and unassignment remain Pastor-only; area read scope does not grant contact,
+registration-history, Person360 or mutation authority. Enforcement remains
+default-off, and this contract does not add concurrency protection.
+
 ### GET /api/dashboard/followups
 
 Purpose:

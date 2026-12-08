@@ -1,6 +1,7 @@
 import { authorizeCareMutation, type CareReadIdentityDependencies } from "../_shared/authorizeCareRead";
 import { resolveTrustedMinistryRole } from "../../services/authorization/resolveTrustedMinistryRole";
 import { readCanonicalStaffDirectory } from "../../services/staff/readCanonicalStaffDirectory";
+import { readMinistryAreas } from "../../services/ministryAreas/ministryAreaCommands";
 import { mayExposeCommittedCareAssignment } from "../_shared/formation";
 import {
   requireCurrentRegistrationContactPermission,
@@ -101,6 +102,18 @@ export async function postCareCandidateAssign(
     const protectedAssignmentEnabled =
       contactWriterHoldEnabled() &&
       process.env.FEATURE_PERMANENT_VISITOR_CARE_ASSIGNMENT === "true";
+    const hasArea = Object.prototype.hasOwnProperty.call(req?.body ?? {}, "responsibleMinistryAreaId");
+    const areaId: unknown = req?.body?.responsibleMinistryAreaId;
+    if (hasArea && !protectedAssignmentEnabled) {
+      context.res = { status: 503, headers: { "cache-control": "no-store" },
+        body: { ok: false, error: "Protected Care assignment unavailable" } };
+      return;
+    }
+    if (hasArea && (!authority.actor || authority.actor.role !== "pastor")) {
+      context.res = { status: 403, headers: { "cache-control": "no-store" },
+        body: { ok: false, error: "Unauthorized" } };
+      return;
+    }
     let actorId: string;
     if (authority.actor) {
       if (!protectedAssignmentEnabled) {
@@ -203,12 +216,25 @@ export async function postCareCandidateAssign(
           !uuid.test(suppliedId) ||
           typeof expectedRevision !== "number" ||
           !Number.isSafeInteger(expectedRevision) ||
-          expectedRevision < 1) {
+          expectedRevision < 1 ||
+          (hasArea && (typeof areaId !== "string" || !validId.test(areaId)))) {
         reply(400, {
           ok: false,
           error: "Invalid protected Care assignment request"
         });
         return;
+      }
+
+      if (hasArea) {
+        const areas = await (dependencies.identity?.readMinistryAreas ?? readMinistryAreas)();
+        if (!Array.isArray(areas)) throw new Error("Canonical ministry areas unavailable");
+        const matches = areas.filter(area =>
+          typeof area?.ministryAreaId === "string" && area.ministryAreaId.trim() === areaId);
+        if (matches.length !== 1 || matches[0].ministryAreaId !== areaId ||
+            matches[0].status !== "active") {
+          reply(400, { ok: false, error: "Invalid responsible ministry area" });
+          return;
+        }
       }
 
       const cutover =
@@ -266,7 +292,8 @@ export async function postCareCandidateAssign(
             operationId: suppliedId,
             actorId,
             assigneeId: assignedTo,
-            expectedRevision
+            expectedRevision,
+            ...(hasArea ? { responsibleMinistryAreaId: areaId } : {})
           }
         );
 
@@ -293,6 +320,8 @@ export async function postCareCandidateAssign(
         if (authority.actor &&
             (synchronized.profile.visitorId !== visitorId ||
              synchronized.profile.assignedTo !== assignedTo ||
+             (synchronized.profile.responsibleMinistryAreaId || undefined) !==
+               (hasArea ? areaId : undefined) ||
              !(await (dependencies.verifyAssignment ?? mayExposeCommittedCareAssignment)(synchronized.profile)))) {
           reply(409, { ok: false, error: "Care assignment requires reconciliation", operationId: suppliedId });
           return;

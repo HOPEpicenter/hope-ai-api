@@ -31,11 +31,13 @@ import type { VisitorsRepository } from "../../src/repositories";
 import { postSixWeekVisitorFollowup } from "../../src/functions/postSixWeekVisitorFollowup";
 import { postSixWeekVisitorFollowupStatus } from "../../src/functions/postSixWeekVisitorFollowupStatus";
 import { postSixWeekVisitorFollowupHistoricalCareOutcome } from "../../src/functions/postSixWeekVisitorFollowupHistoricalCareOutcome";
-import { startSixWeekVisitorFollowup, changeSixWeekFollowupStatus, confirmHistoricalSixWeekCareOutcome } from "../../src/services/followups/sixWeekVisitorFollowupCommands";
+import { startSixWeekVisitorFollowup, changeSixWeekFollowupStatus, confirmHistoricalSixWeekCareOutcome, assignSixWeekFollowupOwner } from "../../src/services/followups/sixWeekVisitorFollowupCommands";
 import { postSixWeekVisitorFollowupTaskOutcome } from "../../src/functions/postSixWeekVisitorFollowupTaskOutcome";
 import { recordSixWeekTaskOutcome } from "../../src/services/followups/sixWeekVisitorFollowupCommands";
 import { applyActivityIntelligenceResolution } from "../../src/services/followups/applyActivityIntelligenceResolution";
 import { getSixWeekVisitorFollowup } from "../../src/functions/getSixWeekVisitorFollowup";
+import { getMinistryAreas } from "../../src/functions/getMinistryAreas";
+import { readPastoralMinistryAreas } from "../../src/services/ministryAreas/readPastoralMinistryAreas";
 import { postSixWeekVisitorFollowupOwner } from "../../src/functions/postSixWeekVisitorFollowupOwner";
 import { readSixWeekVisitorFollowup } from "../../src/services/followups/readSixWeekVisitorFollowups";
 import { readSixWeekOwnerOptions } from "../../src/services/followups/sixWeekVisitorFollowupCommands";
@@ -543,7 +545,9 @@ async function run(): Promise<void> {
       assert.equal(denied.visitorReads.length, 0);
       assert.equal(denied.consentReads.length, 0);
     }
-    async function detail(roleLabel: string, visitorId: string, accessToken: string | null) {
+    async function detail(roleLabel: string, visitorId: string, accessToken: string | null,
+        options: { ownerFailure?: boolean; areaFailure?: boolean; consent?: "granted" | "declined" | "unknown" | "pending_verification" | "unavailable";
+          status?: CanonicalStaffIdentity["status"] } = {}) {
       const context: any = { log: { error: () => undefined } };
       let consentReads = 0;
       let planReads = 0;
@@ -554,7 +558,7 @@ async function run(): Promise<void> {
         params: { visitorId }, query: { includeOwnerOptions: "true", role: "pastor" }
       }, {
         identity: { resolveSigningKey,
-          readStaffDirectory: async () => [staff({ roleLabel })],
+          readStaffDirectory: async () => [staff({ roleLabel, status: options.status ?? "active" })],
           readMinistryAreas: async () => areas },
         resolveAdmin: async () => { throw new Error("Legacy admin resolver must not run"); },
         readPlan: (id, asOf, dependencies) => readSixWeekVisitorFollowup(id, asOf, {
@@ -563,10 +567,11 @@ async function run(): Promise<void> {
             listAll: async () => events,
             listByVisitor: async id => { planReads++; return events.filter(event => event.visitorId === id); }
           },
-          readRegistrationConsent: async () => { consentReads++; return "granted"; }
+          readRegistrationConsent: async () => { consentReads++; return options.consent ?? "granted"; }
         }),
         readOwnerOptions: (plan, actorId, override, dependencies) => {
           optionReads++;
+          if (options.ownerFailure) throw new Error("Synthetic owner authority unavailable");
           assert.equal(override, undefined);
           return readSixWeekOwnerOptions(plan, actorId, override, {
             ...dependencies, readRegistrationConsent: async () => "granted",
@@ -576,6 +581,13 @@ async function run(): Promise<void> {
               staff({ staffId: "team-staff", ministryAreaId: "led-area" }),
               staff({ staffId: "other-staff", ministryAreaId: "other-area" })
             ]
+          });
+        },
+        readPastoralAreas: async () => {
+          if (options.areaFailure) throw new Error("Synthetic area authority unavailable");
+          return readPastoralMinistryAreas({
+            readAreas: async () => areas.slice(0, 3),
+            readStaff: async () => [staff({ roleLabel, ministryAreaId: "led-area" })]
           });
         }
       });
@@ -600,6 +612,90 @@ async function run(): Promise<void> {
     const pastorDetail = await detail("Pastor", "queue-unscoped", valid);
     assert.equal(pastorDetail.response.status, 200);
     assert.equal(pastorDetail.response.body.ownerOptions.length, 3);
+    assert.equal(pastorDetail.response.body.pastoralOversight, true);
+    assert.equal(pastorDetail.response.body.pastoralOversightOnly, true);
+    assert.equal(pastorDetail.response.body.requiresMinistryArea, true);
+    assert.ok(pastorDetail.response.body.areaOptions.some((item: any) => item.ministryAreaId === "led-area"));
+    assert.equal(ledDetail.response.body.pastoralOversight, undefined);
+    assert.equal(ownDetail.response.body.pastoralOversight, undefined);
+    const ownerUnavailable = await detail("Pastor", "queue-unscoped", valid, { ownerFailure: true });
+    assert.equal(ownerUnavailable.response.status, 200);
+    assert.equal(ownerUnavailable.response.body.pastoralOversight, true);
+    assert.deepEqual(ownerUnavailable.response.body.ownerOptions, []);
+    const areaUnavailable = await detail("Pastor", "queue-unscoped", valid, { areaFailure: true });
+    assert.equal(areaUnavailable.response.status, 200);
+    assert.equal(areaUnavailable.response.body.pastoralOversight, true);
+    assert.deepEqual(areaUnavailable.response.body.areaOptions, []);
+    assert.equal((await detail("Pastor", "queue-unscoped", valid, { consent: "declined" })).response.status, 500);
+    assert.equal((await detail("Pastor", "queue-unscoped", valid, { consent: "unknown" })).response.status, 500);
+    assert.equal((await detail("Pastor", "queue-unscoped", valid, { consent: "pending_verification" })).response.status, 500);
+    assert.equal((await detail("Pastor", "queue-unscoped", valid, { consent: "unavailable" })).response.status, 500);
+    assert.equal((await detail("Pastor", "queue-unscoped", valid, { status: "inactive" })).response.status, 403);
+    assert.equal((await detail("Admin", "queue-unscoped", valid)).response.status, 403);
+    events.push({
+      visitorId: "queue-closed", eventId: "closed-start", actorId: "synthetic-system",
+      occurredAt: "2026-11-01T12:00:00.000Z", type: "six_week_followup.plan_started",
+      data: { firstVisitDate: "2026-11-01", ownerStaffId: null, contactConsent: true }
+    }, {
+      visitorId: "queue-closed", eventId: "closed-cancel", actorId: "synthetic-system",
+      occurredAt: "2026-11-02T12:00:00.000Z", type: "six_week_followup.plan_cancelled",
+      data: { reason: "Synthetic" }
+    });
+    const closedDetail = await detail("Pastor", "queue-closed", valid);
+    assert.equal(closedDetail.response.status, 200);
+    assert.equal(closedDetail.response.body.pastoralOversight, true);
+    assert.equal(closedDetail.response.body.requiresMinistryArea, undefined);
+    assert.deepEqual(closedDetail.response.body.ownerOptions, []);
+
+    async function pastoralAreas(roleLabel: string, accessToken: string | null,
+        status: CanonicalStaffIdentity["status"] = "active", unavailable = false) {
+      const context: any = { log: { error: () => undefined } };
+      let reads = 0;
+      await getMinistryAreas(context, {
+        headers: { "x-api-key": settings.HOPE_API_KEY,
+          ...(accessToken ? { authorization: `Bearer ${accessToken}` } : {}) },
+        query: { view: "pastoral" }
+      }, {
+        identity: { resolveSigningKey, readStaffDirectory: async () => [staff({ roleLabel, status })],
+          readMinistryAreas: async () => areas },
+        readPastoralAreas: async () => {
+          reads++;
+          if (unavailable) throw new Error("Synthetic authority unavailable");
+          return readPastoralMinistryAreas({
+            readAreas: async () => areas.slice(0, 3),
+            readStaff: async () => [
+              staff({ ministryAreaId: "led-area" }),
+              staff({ staffId: "inactive-staff", status: "inactive", ministryAreaId: "led-area" })
+            ]
+          });
+        }
+      });
+      return { response: context.res, reads };
+    }
+    const pastorAreas = await pastoralAreas("Pastor", valid);
+    assert.equal(pastorAreas.response.status, 200);
+    const ledArea = pastorAreas.response.body.items.find((item: any) => item.ministryAreaId === "led-area");
+    assert.deepEqual(Object.keys(ledArea).sort(), ["activeStaffCount", "displayName", "ministryAreaId"]);
+    assert.equal(ledArea.activeStaffCount, 1);
+    for (const denied of [await pastoralAreas("Admin", valid), await pastoralAreas("Ministry Leader", valid),
+      await pastoralAreas("Staff", valid), await pastoralAreas("Pastor", null),
+      await pastoralAreas("Pastor", valid, "inactive")]) {
+      assert([401, 403].includes(denied.response.status));
+      assert.equal(denied.reads, 0);
+    }
+    assert.equal((await pastoralAreas("Pastor", valid, "active", true)).response.status, 500);
+    await assert.rejects(() => readPastoralMinistryAreas({
+      readAreas: async () => [areas[0], areas[0]],
+      readStaff: async () => []
+    }), /authority unavailable/);
+    process.env.FEATURE_ENTRA_SIX_WEEK_QUEUE_AUTHORIZATION = "false";
+    try {
+      const legacyView = await pastoralAreas("Pastor", valid);
+      assert.equal(legacyView.response.status, 404);
+      assert.equal(legacyView.reads, 0);
+    } finally {
+      process.env.FEATURE_ENTRA_SIX_WEEK_QUEUE_AUTHORIZATION = settings.FEATURE_ENTRA_SIX_WEEK_QUEUE_AUTHORIZATION;
+    }
     const noTokenDetail = await detail("Pastor", "queue-own", null);
     assert.equal(noTokenDetail.response.status, 401);
     assert.equal(noTokenDetail.planReads, 0);
@@ -639,6 +735,62 @@ async function run(): Promise<void> {
     for (const allowed of [await assignRequest("Pastor", valid), await assignRequest("Ministry Leader", valid)]) {
       assert.equal(allowed.response.status, 409);
       assert.equal(allowed.commandCalls, 1);
+    }
+
+    async function unscopedAssignment(areaId: string | undefined, options: {
+      closed?: boolean; consent?: "granted" | "declined"; stale?: boolean; areaFailure?: boolean;
+    } = {}) {
+      const local = events.filter(event => event.visitorId === "queue-unscoped");
+      if (options.closed) local.push({
+        visitorId: "queue-unscoped", eventId: "closed-event", actorId: "synthetic-staff-1",
+        occurredAt: "2026-11-02T12:00:00.000Z", type: "six_week_followup.plan_cancelled",
+        data: { reason: "Synthetic" }
+      });
+      let writes = 0;
+      const context: any = { log: { error: () => undefined } };
+      await postSixWeekVisitorFollowupOwner(context, {
+        headers: { "x-api-key": settings.HOPE_API_KEY, authorization: `Bearer ${valid}` },
+        params: { visitorId: "queue-unscoped" },
+        body: { ownerStaffId: "team-staff", responsibleMinistryAreaId: areaId,
+          expectedLastEventId: options.stale ? "stale" : local[local.length - 1].eventId }
+      }, {
+        identity: { resolveSigningKey, readStaffDirectory: async () => [staff({ roleLabel: "Pastor" })] },
+        assignOwner: (input, deps) => assignSixWeekFollowupOwner(input, {
+          ...deps,
+          readActor: async () => ({ staffId: "synthetic-staff-1", status: "active", roleLabel: "Pastor" }),
+          readAssignee: async () => ({ staffId: "team-staff", status: "active", roleLabel: "Staff" }),
+          readMinistryAreas: async () => {
+            if (options.areaFailure) throw new Error("Synthetic area authority unavailable");
+            return areas;
+          },
+          readRegistrationConsent: async () => options.consent ?? "granted",
+          now: () => "2026-12-07T12:00:00.000Z",
+          newEventId: () => "synthetic-owner-event",
+          repository: {
+            listByVisitor: async () => local,
+            append: async () => { throw new Error("Legacy writer must not run"); },
+            assignConsentProtectedOwner: async event => {
+              writes++;
+              local.push(event);
+              return "claimed" as const;
+            }
+          }
+        })
+      });
+      return { response: context.res, writes };
+    }
+    const assignedUnscoped = await unscopedAssignment("led-area");
+    assert.equal(assignedUnscoped.response.status, 202);
+    assert.equal(assignedUnscoped.writes, 1);
+    assert.equal(assignedUnscoped.response.body.plan.responsibleMinistryAreaId, "led-area");
+    for (const [areaId, options, status] of [
+      [undefined, {}, 403], ["missing-area", {}, 403], ["inactive-area", {}, 403],
+      ["led-area", { closed: true }, 409], ["led-area", { consent: "declined" }, 409],
+      ["led-area", { stale: true }, 409], ["led-area", { areaFailure: true }, 503]
+    ] as const) {
+      const denied = await unscopedAssignment(areaId, options);
+      assert.equal(denied.response.status, status);
+      assert.equal(denied.writes, 0);
     }
 
     async function taskRequest(roleLabel: string, visitorId: string, accessToken: string | null,

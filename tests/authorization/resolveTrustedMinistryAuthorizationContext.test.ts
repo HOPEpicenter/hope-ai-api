@@ -7,6 +7,7 @@ import {
   SignJWT,
   type JWTVerifyGetKey
 } from "jose";
+import type { CanonicalMinistryArea } from "../../src/domain/ministryAreas/projectMinistryAreas";
 import type { CanonicalStaffIdentity } from "../../src/domain/staff/projectStaffDirectory";
 import { resolveTrustedMinistryAuthorizationContext } from "../../src/services/authorization/resolveTrustedMinistryAuthorizationContext";
 import type { EntraStaffTokenVerificationConfiguration } from "../../src/services/authorization/verifyEntraStaffAccessToken";
@@ -92,7 +93,8 @@ async function run(): Promise<void> {
 
   async function resolve(
     accessToken: string,
-    records: CanonicalStaffIdentity[]
+    records: CanonicalStaffIdentity[],
+    areas: CanonicalMinistryArea[] = []
   ) {
     let reads = 0;
     const result = await resolveTrustedMinistryAuthorizationContext(
@@ -100,6 +102,7 @@ async function run(): Promise<void> {
       configuration(),
       {
         resolveSigningKey,
+        readMinistryAreas: async () => areas,
         readStaffDirectory: async () => {
           reads++;
           return records;
@@ -246,6 +249,32 @@ async function run(): Promise<void> {
       /Delegated ministry identity configuration is required/
     );
   }
+
+  function area(id: string, changes: Partial<CanonicalMinistryArea> = {}): CanonicalMinistryArea {
+    return {
+      ministryAreaId: id, displayName: "Synthetic Area", status: "active",
+      leaderStaffId: "synthetic-staff-1", leaderStaffIds: ["synthetic-staff-1"],
+      createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z",
+      lastEventId: "synthetic-area-event", ...changes
+    };
+  }
+  const areas = [
+    area("led-area"),
+    area("inactive-area", { status: "inactive" }),
+    area("other-area", { leaderStaffId: "other-staff", leaderStaffIds: ["other-staff"] }),
+    area("ambiguous-area"), area("ambiguous-area")
+  ];
+  const leader = await resolve(valid, [staff({ roleLabel: "Ministry Leader" })], areas);
+  assert.deepEqual(leader.result.ledMinistryAreaIds, ["led-area"]);
+  for (const roleLabel of ["Pastor", "Care Team Staff"]) {
+    const result = await resolve(valid, [staff({ roleLabel })], areas);
+    assert.deepEqual(result.result.ledMinistryAreaIds, []);
+  }
+  await assert.rejects(() => resolveTrustedMinistryAuthorizationContext(valid, configuration(), {
+    resolveSigningKey,
+    readStaffDirectory: async () => [staff({ roleLabel: "Ministry Leader" })],
+    readMinistryAreas: async () => { throw new Error("synthetic area read unavailable"); }
+  }), /synthetic area read unavailable/);
 
   // Real signed synthetic token exercises the shared HTTP parser and
   // the existing cryptographic/canonical identity resolver together.

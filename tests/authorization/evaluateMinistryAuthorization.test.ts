@@ -152,6 +152,25 @@ function run(): void {
     "unassigned_work"
   );
 
+  // Six-Week access is plan-specific, not a general person assignment.
+  allowed(request({ action: "six_week.view", actor: { assignedVisitorIds: [] } }),
+    "assigned_work", "assigned_work");
+  for (const ownerStaffId of [null, "other-staff", "", " synthetic-staff-1"]) {
+    denied(request({ action: "six_week.view", resource: { ownerStaffId } }),
+      "unassigned_work");
+  }
+  allowed(request({ action: "six_week.view",
+    actor: { role: "ministry_leader", ledMinistryAreaIds: ["synthetic-area-1"] },
+    resource: { ownerStaffId: null } }), "ministry_area", "ministry_leadership");
+  for (const responsibleMinistryAreaId of [null, "other-area"]) {
+    denied(request({ action: "six_week.view",
+      actor: { role: "ministry_leader", ledMinistryAreaIds: ["synthetic-area-1"] },
+      resource: { responsibleMinistryAreaId } }), "out_of_scope");
+  }
+  allowed(request({ action: "six_week.view", actor: { role: "pastor" },
+    resource: { responsibleMinistryAreaId: null, ownerStaffId: null } }),
+    "congregation", "pastor_oversight");
+
   // Pastoral notes cannot be obtained through ordinary assignment.
   denied(
     request({ action: "pastoral_notes.view" }),

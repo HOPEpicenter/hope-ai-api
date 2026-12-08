@@ -8,11 +8,14 @@ import {
   type EntraStaffTokenVerificationConfiguration
 } from "./verifyEntraStaffAccessToken";
 import type { JWTVerifyGetKey } from "jose";
+import type { CanonicalMinistryArea } from "../../domain/ministryAreas/projectMinistryAreas";
+import { resolveTrustedMinistryLeadershipScope } from "./resolveTrustedMinistryLeadershipScope";
 import { resolveTrustedMinistryRole } from "./resolveTrustedMinistryRole";
 
 export type ResolveTrustedMinistryAuthorizationContextDependencies = {
   readStaffDirectory?: () => Promise<CanonicalStaffIdentity[]>;
   resolveSigningKey?: JWTVerifyGetKey;
+  readMinistryAreas?: () => Promise<CanonicalMinistryArea[]>;
 };
 
 /**
@@ -23,8 +26,9 @@ export type ResolveTrustedMinistryAuthorizationContextDependencies = {
  * Client-supplied staff IDs, roles, ministry scopes, and visitor assignments
  * must never be treated as authorization evidence.
  *
- * This does not authorize HTTP requests. Leadership and assignment scopes
- * deliberately remain empty until independently established.
+ * This does not authorize HTTP requests. Leadership scope comes from the
+ * canonical active area roster. Visitor assignments remain empty until
+ * independently established by the resource-specific read boundary.
  */
 export async function resolveTrustedMinistryAuthorizationContext(
   accessToken: string,
@@ -110,11 +114,19 @@ export async function resolveTrustedMinistryAuthorizationContext(
     throw new Error("Canonical staff role is not authorized");
   }
 
+  const ledMinistryAreaIds = role === "ministry_leader"
+    ? resolveTrustedMinistryLeadershipScope(
+        staff.staffId,
+        await (dependencies.readMinistryAreas ??
+          (await import("../ministryAreas/ministryAreaCommands")).readMinistryAreas)()
+      )
+    : [];
+
   return {
     verifiedStaffId: staff.staffId,
     role,
     active: true,
-    ledMinistryAreaIds: [],
+    ledMinistryAreaIds,
     assignedVisitorIds: []
   };
 }

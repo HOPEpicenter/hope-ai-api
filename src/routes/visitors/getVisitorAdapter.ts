@@ -3,7 +3,7 @@ import type { VisitorsRepository } from "../../repositories";
 import { requireAuthenticatedMinistryActor } from "../../functions/_shared/authenticatedMinistryActor";
 import { getEntraSixWeekQueueAuthorizationConfiguration } from "../../config/entraSixWeekQueueAuthorization";
 import type { ResolveTrustedMinistryAuthorizationContextDependencies } from "../../services/authorization/resolveTrustedMinistryAuthorizationContext";
-import { readScopedPerson, type PeopleScopeDependencies } from "../../services/authorization/readScopedPeople";
+import { readScopedDirectoryPerson, type PeopleScopeDependencies } from "../../services/authorization/readScopedPeople";
 
 export function createGetVisitorAdapter(visitorsRepository: VisitorsRepository, dependencies: {
   identity?: ResolveTrustedMinistryAuthorizationContextDependencies;
@@ -19,7 +19,7 @@ export function createGetVisitorAdapter(visitorsRepository: VisitorsRepository, 
       if (configuration) {
         const verified = await requireAuthenticatedMinistryActor(req, configuration, dependencies.identity);
         if (!verified.ok) return res.status(verified.status).json(verified.body);
-        visitor = await readScopedPerson(verified.actor, id,
+        visitor = await readScopedDirectoryPerson(verified.actor, id,
           visitorId => visitorsRepository.getById(visitorId), dependencies.scope);
       } else {
         visitor = await visitorsRepository.getById(id);

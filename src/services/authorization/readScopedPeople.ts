@@ -5,9 +5,11 @@ import { projectSixWeekVisitorFollowup, projectSixWeekVisitorFollowups,
 import { SixWeekFollowupEventsRepository } from "../../repositories/sixWeekFollowupEventsRepository";
 import { mayReadSixWeekPlan } from "../followups/readSixWeekVisitorFollowups";
 import { classifyConfiguredSyntheticVisitor, isConfiguredSyntheticVisitorId } from "../visitors/isSyntheticVisitorRecord";
+import { readScopedCareCandidate, readScopedCareList, type ScopedCareDependencies } from "../care/readScopedCare";
 
 export type PeopleScopeDependencies = {
   repository?: Pick<SixWeekFollowupEventsRepository, "listAll" | "listByVisitor">;
+  care?: ScopedCareDependencies;
 };
 
 function eligible(plan: SixWeekVisitorFollowupPlan, actor: MinistryAuthorizationContextV1): boolean {
@@ -49,6 +51,26 @@ export async function readScopedPerson(
   return actor.role === "pastor" ? visitor : basicIdentity(visitor);
 }
 
+export async function readScopedDirectoryPerson(
+  actor: MinistryAuthorizationContextV1,
+  visitorId: string,
+  getVisitor: (id: string) => Promise<Visitor | null>,
+  dependencies: PeopleScopeDependencies = {}
+): Promise<Visitor | null> {
+  const person = await readScopedPerson(actor, visitorId, getVisitor, dependencies);
+  if (person || !usable(actor) || actor.role === "pastor" ||
+      !visitorId || visitorId !== visitorId.trim()) return person;
+  let verifiedVisitor: Visitor | null = null;
+  const care = await readScopedCareCandidate(actor, visitorId, {
+    ...dependencies.care,
+    readVisitor: async id => {
+      verifiedVisitor = await getVisitor(id);
+      return verifiedVisitor;
+    }
+  });
+  return care && verifiedVisitor ? basicIdentity(verifiedVisitor) : null;
+}
+
 export async function readScopedPeople(
   actor: MinistryAuthorizationContextV1,
   limit: number,
@@ -64,12 +86,26 @@ export async function readScopedPeople(
   const repository = dependencies.repository ?? new SixWeekFollowupEventsRepository();
   const plans = projectSixWeekVisitorFollowups(await repository.listAll())
     .filter(plan => eligible(plan, actor));
+  const resolved = new Map<string, Promise<Visitor | null>>();
+  const resolveVisitor = (id: string) => {
+    let visitor = resolved.get(id);
+    if (!visitor) {
+      visitor = getVisitor(id);
+      resolved.set(id, visitor);
+    }
+    return visitor;
+  };
+  const care = await readScopedCareList(actor, {}, {
+    ...dependencies.care,
+    readVisitor: resolveVisitor
+  });
   // Resolve only authorized IDs; never page a congregation-wide list and
   // filter afterward. Count only existing authorized profiles.
-  const ids = [...new Set(plans.map(plan => plan.visitorId))];
+  const ids = [...new Set([...plans.map(plan => plan.visitorId),
+    ...care.items.map(item => item.visitorId)])];
   const people: Visitor[] = [];
   for (const id of ids) {
-    const visitor = await getVisitor(id);
+    const visitor = await resolveVisitor(id);
     if (visitor?.visitorId === id) people.push(basicIdentity(visitor));
   }
   people.sort((a, b) => {

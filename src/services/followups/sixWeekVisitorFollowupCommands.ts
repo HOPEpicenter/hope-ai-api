@@ -29,6 +29,9 @@ import {
 import { projectMinistryAreas } from "../../domain/ministryAreas/projectMinistryAreas";
 import { MinistryAreaEventsRepository } from "../../repositories/ministryAreaEventsRepository";
 import { resolveTrustedMinistryLeadershipScope } from "../authorization/resolveTrustedMinistryLeadershipScope";
+import { resolveTrustedMinistryRole } from "../authorization/resolveTrustedMinistryRole";
+import type { MinistryAuthorizationContextV1 } from "../../contracts/ministryAuthorizationPolicy.v1";
+import type { CanonicalMinistryArea } from "../../domain/ministryAreas/projectMinistryAreas";
 import {
   canOverrideSixWeekPlanOwner
 } from "../authorization/pastoralAuthorization";
@@ -61,6 +64,9 @@ export type SixWeekFollowupCommandDependencies = {
   visitorExists?: (visitorId: string) => Promise<boolean>;
   readActor?: (actorId: string) => Promise<StaffIdentity | null>;
   readAssignee?: (staffId: string) => Promise<StaffIdentity | null>;
+  // Trusted server-side dependency only. Never populate from request body.
+  trustedMinistryActor?: MinistryAuthorizationContextV1;
+  readMinistryAreas?: () => Promise<CanonicalMinistryArea[]>;
   recordCareEvent?: SixWeekCareEventRecorder;
   readRegistrationConsent?: (
     visitorId: string
@@ -98,6 +104,7 @@ export type StartSixWeekFollowupInput = {
 export type AssignSixWeekFollowupOwnerInput = {
   visitorId: string;
   ownerStaffId: string;
+  responsibleMinistryAreaId?: string;
   expectedLastEventId?: string;
   actorId: string;
   administrativeOverrideVerified?: true;
@@ -483,7 +490,10 @@ export async function readSixWeekOwnerOptions(
   actorId: string,
   administrativeOverrideVerified?: true
 ): Promise<Array<{ staffId: string; displayName: string; roleLabel: string | null }>> {
-  if (plan.status === "completed" || plan.status === "cancelled" ||
+  // Legacy owner-option callers cannot authorize an explicitly scoped plan.
+  // The authenticated, scoped options path will be integrated with HTTP enforcement.
+  if (plan.responsibleMinistryAreaId ||
+      plan.status === "completed" || plan.status === "cancelled" ||
       await requireCurrentRegistrationConsent(plan.visitorId, {}, true)) {
     return [];
   }
@@ -534,14 +544,61 @@ export async function assignSixWeekFollowupOwner(
     return commandFailure(409, "Follow-up plan changed. Refresh before assigning an owner.");
   }
   const authorityEnabled = contactWriterHoldEnabled();
-  if (existing.ownerStaffId === ownerStaffId && existing.ownerStaffId === actorId &&
+  const trusted = dependencies.trustedMinistryActor;
+  let responsibleMinistryAreaId: string | undefined;
+  if (trusted !== undefined) {
+    if (!trusted || trusted.active !== true ||
+        trusted.verifiedStaffId !== actorId ||
+        actorResult.actor.staffId !== actorId ||
+        assignee.staffId !== ownerStaffId ||
+        trusted.role !== resolveTrustedMinistryRole({
+          status: actorResult.actor.status,
+          roleLabel: actorResult.actor.roleLabel ?? null
+        }) ||
+        (trusted.role !== "pastor" && trusted.role !== "ministry_leader")) {
+      return commandFailure(403, "Verified ministry leadership is required");
+    }
+    if (!authorityEnabled || !repository.assignConsentProtectedOwner) {
+      return commandFailure(503, CONTACT_WRITER_HOLD_MESSAGE);
+    }
+    if (input.expectedLastEventId !== existing.lastEventId) {
+      return commandFailure(409, "Follow-up plan changed. Refresh before assigning an owner.");
+    }
+    const requestedArea = input.responsibleMinistryAreaId ?? existing.responsibleMinistryAreaId;
+    if (typeof requestedArea !== "string" ||
+        !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(requestedArea)) {
+      return commandFailure(403, "An explicit responsible ministry area is required");
+    }
+    try {
+      const areas = await (dependencies.readMinistryAreas ??
+        (await import("../ministryAreas/ministryAreaCommands")).readMinistryAreas)();
+      const matches = areas.filter(area => area.ministryAreaId.trim() === requestedArea);
+      if (matches.length !== 1 || matches[0].ministryAreaId !== requestedArea ||
+          matches[0].status !== "active") {
+        return commandFailure(403, "Responsible ministry area is unavailable");
+      }
+      if (trusted.role === "ministry_leader" &&
+          (existing.responsibleMinistryAreaId !== requestedArea ||
+            !trusted.ledMinistryAreaIds.includes(requestedArea) ||
+            !resolveTrustedMinistryLeadershipScope(actorId, areas).includes(requestedArea) ||
+            assignee.ministryAreaId !== requestedArea)) {
+        return commandFailure(403, "Assignment is outside your authorized ministry area");
+      }
+    } catch {
+      return commandFailure(503, "Ministry area authority could not be verified");
+    }
+    responsibleMinistryAreaId = requestedArea;
+  } else if (input.responsibleMinistryAreaId !== undefined || existing.responsibleMinistryAreaId) {
+    return commandFailure(403, "Verified ministry leadership is required");
+  }
+  if (trusted === undefined && existing.ownerStaffId === ownerStaffId && existing.ownerStaffId === actorId &&
       input.administrativeOverrideVerified !== true) {
     return commandFailure(409, "Follow-up plan already has an owner");
   }
 
-  const canAssign = await canAssignOwner(
-    existing, actorResult.actor, input.administrativeOverrideVerified
-  );
+  const canAssign = trusted !== undefined
+    ? () => true // Strict, verified assignment checks above are mandatory.
+    : await canAssignOwner(existing, actorResult.actor, input.administrativeOverrideVerified);
   if (!canAssign(assignee)) {
     if (!existing.ownerStaffId) {
       return commandFailure(403, "A Care Team Staff member may only claim a follow-up plan for themselves");
@@ -556,7 +613,9 @@ export async function assignSixWeekFollowupOwner(
   );
   if (consentFailure) return consentFailure;
 
-  if (authorityEnabled && existing.ownerStaffId === ownerStaffId) {
+  if (authorityEnabled && existing.ownerStaffId === ownerStaffId &&
+      (responsibleMinistryAreaId === undefined ||
+        responsibleMinistryAreaId === existing.responsibleMinistryAreaId)) {
     return commandFailure(409, "This Staff member already owns the follow-up plan");
   }
 
@@ -570,7 +629,7 @@ export async function assignSixWeekFollowupOwner(
     type: "six_week_followup.owner_assigned",
     occurredAt,
     actorId,
-    data: { ownerStaffId }
+    data: { ownerStaffId, ...(responsibleMinistryAreaId ? { responsibleMinistryAreaId } : {}) }
   };
 
   if (!authorityEnabled) {
@@ -593,7 +652,10 @@ export async function assignSixWeekFollowupOwner(
 
   const events = await repository.listByVisitor(visitorId);
   const plan = projectSixWeekVisitorFollowup(events, occurredAt);
-  if (!plan || !events.some(item => item.eventId === event.eventId)) {
+  if (!plan || !events.some(item => item.eventId === event.eventId) ||
+      (responsibleMinistryAreaId !== undefined &&
+        (plan.responsibleMinistryAreaId !== responsibleMinistryAreaId ||
+          plan.ownerStaffId !== ownerStaffId))) {
     return commandFailure(503, "Owner assignment projection could not be confirmed");
   }
 

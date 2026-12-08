@@ -21,6 +21,7 @@ export type SixWeekCareOutcome = "connected" | "closed";
 export type SixWeekFollowupEventData = {
   firstVisitDate?: string;
   ownerStaffId?: string | null;
+  responsibleMinistryAreaId?: string;
   contactConsent?: boolean;
   preferredContactMethod?: SixWeekContactMethod | null;
   weekNumber?: number;
@@ -115,6 +116,8 @@ export type SixWeekVisitorFollowupPlan = {
   startedAt: string;
   startedBy: string;
   ownerStaffId: string | null;
+  // Optional on legacy typed callers; canonical projections always supply null or an explicit ID.
+  responsibleMinistryAreaId?: string | null;
   contactConsent: true;
   preferredContactMethod: SixWeekContactMethod | null;
   status: SixWeekPlanStatus;
@@ -191,6 +194,7 @@ export function projectSixWeekVisitorFollowup(
   }
 
   let ownerStaffId = normalizeText(started.data.ownerStaffId) || null;
+  let responsibleMinistryAreaId: string | null = null;
   let status: SixWeekPlanStatus = "active";
   let pausedAt: string | null = null;
   let cancelledAt: string | null = null;
@@ -202,6 +206,11 @@ export function projectSixWeekVisitorFollowup(
   for (const event of ordered) {
     if (event.type === "six_week_followup.owner_assigned") {
       ownerStaffId = normalizeText(event.data.ownerStaffId) || null;
+      // Only an explicit audited owner assignment establishes plan scope.
+      // Older assignments and malformed IDs never inherit authority.
+      const areaId = event.data.responsibleMinistryAreaId;
+      responsibleMinistryAreaId = ownerStaffId && typeof areaId === "string" &&
+        /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(areaId) ? areaId : null;
       continue;
     }
 
@@ -330,6 +339,7 @@ export function projectSixWeekVisitorFollowup(
     startedAt: started.occurredAt,
     startedBy: started.actorId,
     ownerStaffId,
+    responsibleMinistryAreaId,
     contactConsent: true,
     preferredContactMethod:
       started.data.preferredContactMethod ?? null,

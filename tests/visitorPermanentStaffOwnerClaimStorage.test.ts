@@ -42,6 +42,7 @@ const later = "2026-11-24T13:00:00.000Z";
 
 for (const scenario of [
   "authorized_claim",
+  "explicit_ministry_scope",
   "competing_claims",
   "pastor_and_leader_delegation",
   "competing_reassignments",
@@ -122,7 +123,71 @@ for (const scenario of [
           data: { ownerStaffId: "synthetic-staff-a" }
         };
 
-        if (scenario === "authorized_claim") {
+        if (scenario === "explicit_ministry_scope") {
+          const areaId = "synthetic-area-a";
+          const leaderId = "synthetic-leader";
+          const pastorId = "synthetic-pastor";
+          const staffId = "synthetic-staff-a";
+          const nextStaffId = "synthetic-staff-b";
+          const roster = [{
+            ministryAreaId: areaId, displayName: "Synthetic Area",
+            status: "active" as const, leaderStaffId: leaderId,
+            leaderStaffIds: [leaderId], createdAt: stamp, updatedAt: stamp,
+            lastEventId: "synthetic-area-event"
+          }];
+          let eventNumber = 0;
+          function assign(
+            actorId: string,
+            role: "pastor" | "ministry_leader" | "staff",
+            ownerStaffId: string,
+            expectedLastEventId: string,
+            responsibleMinistryAreaId?: string,
+            assigneeArea = areaId
+          ) {
+            return assignSixWeekFollowupOwner({
+              visitorId, actorId, ownerStaffId, expectedLastEventId, responsibleMinistryAreaId
+            }, {
+              repository,
+              now: () => later,
+              newEventId: () => `scoped-owner-${++eventNumber}`,
+              readActor: async id => ({
+                staffId: id, status: "active",
+                roleLabel: role === "pastor" ? "Pastor" :
+                  role === "ministry_leader" ? "Ministry Leader" : "Care Team Staff"
+              }),
+              readAssignee: async id => ({
+                staffId: id, status: "active", ministryAreaId: assigneeArea
+              }),
+              trustedMinistryActor: {
+                verifiedStaffId: actorId, role, active: true,
+                ledMinistryAreaIds: role === "ministry_leader" ? [areaId] : [],
+                assignedVisitorIds: []
+              },
+              readMinistryAreas: async () => roster
+            });
+          }
+          assert.equal((await assign(staffId, "staff", staffId, planEvent.eventId, areaId)).accepted, false);
+          assert.equal((await assign(leaderId, "ministry_leader", staffId, planEvent.eventId, areaId)).accepted, false);
+          assert.equal((await assign(pastorId, "pastor", staffId, planEvent.eventId)).accepted, false);
+          // Preserve ordinary pilot behavior for unscoped plans.
+          const legacy = await claim(staffId);
+          assert(legacy.accepted);
+          assert.equal(legacy.plan.responsibleMinistryAreaId, null);
+          const scoped = await assign(pastorId, "pastor", staffId, legacy.plan.lastEventId, areaId);
+          assert(scoped.accepted);
+          assert.equal(scoped.plan.responsibleMinistryAreaId, areaId);
+          assert.equal(scoped.plan.ownerStaffId, staffId);
+          assert.equal((await claim(nextStaffId)).accepted, false);
+          assert.equal((await assign(leaderId, "ministry_leader", nextStaffId, scoped.plan.lastEventId, areaId, "other-area")).accepted, false);
+          const reassigned = await assign(leaderId, "ministry_leader", nextStaffId, scoped.plan.lastEventId);
+          assert(reassigned.accepted);
+          assert.equal(reassigned.plan.ownerStaffId, nextStaffId);
+          assert.equal(reassigned.plan.responsibleMinistryAreaId, areaId);
+          assert.equal((await assign(pastorId, "pastor", staffId, scoped.plan.lastEventId, areaId)).accepted, false);
+          const persisted = await repository.listByVisitor(visitorId);
+          assert.equal(projectSixWeekVisitorFollowup(persisted)?.responsibleMinistryAreaId, areaId);
+          assert.equal(persisted.filter(event => event.type === "six_week_followup.owner_assigned").length, 3);
+        } else if (scenario === "authorized_claim") {
           const inactive = await claim("synthetic-inactive", false);
           assert.equal(inactive.accepted, false);
 

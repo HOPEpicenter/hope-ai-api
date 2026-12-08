@@ -70,6 +70,13 @@ jobs:
           $ErrorActionPreference = "Stop"
           npm run build
 
+      - name: Local dashboard token custody regressions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          npm run test:dashboard-token-custody
+          if ($LASTEXITCODE -ne 0) { throw "Local dashboard token custody regressions failed" }
+
       - name: E149A disabled Staff authority regressions
         shell: pwsh
         run: |

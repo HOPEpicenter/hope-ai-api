@@ -13,6 +13,7 @@
     "guard": "pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/guard-no-azure-functions.ps1",
     "start:dist": "node dist/index.js",
     "test": "npm run test:smoke",
+    "test:dashboard-token-custody": "ts-node tests/authorization/dashboardTokenCustodyLocal.test.ts",
     "test:smoke": "pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/run-smoke.ps1",
     "verify:layout": "pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/verify-functions-layout.ps1",
     "pilot:audit-data": "node ./scripts/cleanupTestData.js --audit",

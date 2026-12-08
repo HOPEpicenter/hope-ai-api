@@ -1,0 +1,8 @@
+{
+  "scriptFile": "../dist/functions/postDashboardTokenCustodyResolve/index.js",
+  "entryPoint": "postDashboardTokenCustodyResolve",
+  "bindings": [
+    { "type": "httpTrigger", "direction": "in", "authLevel": "anonymous", "name": "req", "methods": ["post"], "route": "dashboard-token-custody/resolve" },
+    { "type": "http", "direction": "out", "name": "res" }
+  ]
+}

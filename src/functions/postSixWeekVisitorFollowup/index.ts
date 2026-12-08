@@ -2,6 +2,9 @@ import {
   startConsentProtectedSixWeekFollowup
 } from "../../services/followups/startConsentProtectedSixWeekFollowup";
 import { requireApiKeyForFunction } from "../_shared/apiKey";
+import { requireAuthenticatedMinistryActor } from "../_shared/authenticatedMinistryActor";
+import { getEntraSixWeekQueueAuthorizationConfiguration } from "../../config/entraSixWeekQueueAuthorization";
+import type { ResolveTrustedMinistryAuthorizationContextDependencies } from "../../services/authorization/resolveTrustedMinistryAuthorizationContext";
 import {
   resolveSixWeekActorAuthorization
 } from "../_shared/sixWeekStaffActor";
@@ -17,6 +20,7 @@ import {
 type SixWeekStartHttpDependencies = {
   resolveActor?: typeof resolveSixWeekActorAuthorization;
   startFollowup?: typeof startSixWeekVisitorFollowup;
+  identity?: ResolveTrustedMinistryAuthorizationContextDependencies;
 };
 
 export async function postSixWeekVisitorFollowup(
@@ -35,6 +39,31 @@ export async function postSixWeekVisitorFollowup(
         headers: { "content-type": "application/json; charset=utf-8" },
         body: { ...auth.body, authRejectedBy: "postSixWeekVisitorFollowup" }
       };
+      return;
+    }
+
+    const configuration = getEntraSixWeekQueueAuthorizationConfiguration();
+    if (configuration) {
+      const verified = await requireAuthenticatedMinistryActor(req, configuration, dependencies.identity);
+      if (!verified.ok) {
+        context.res = { status: verified.status,
+          headers: { "content-type": "application/json; charset=utf-8" }, body: verified.body };
+        return;
+      }
+      if (verified.actor.role !== "pastor") {
+        context.res = { status: 403, headers: { "content-type": "application/json; charset=utf-8" },
+          body: { ok: false, error: "Verified pastor authority is required" } };
+        return;
+      }
+      const body = req?.body ?? {};
+      const result = await (dependencies.startFollowup ?? startSixWeekVisitorFollowup)({
+        visitorId: req?.params?.visitorId, firstVisitDate: body.firstVisitDate,
+        ownerStaffId: body.ownerStaffId, contactConsent: body.contactConsent,
+        preferredContactMethod: body.preferredContactMethod, actorId: verified.actor.verifiedStaffId
+      }, { trustedMinistryActor: verified.actor });
+      context.res = { status: result.status, headers: { "content-type": "application/json; charset=utf-8" },
+        body: result.accepted ? { ok: true, requestId, ...result } :
+          { ok: false, requestId, error: result.error } };
       return;
     }
 

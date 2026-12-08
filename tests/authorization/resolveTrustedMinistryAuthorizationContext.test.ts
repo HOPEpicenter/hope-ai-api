@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { postSixWeekVisitorFollowup } from "../../src/functions/postSixWeekVisitorFollowup";
+import { postSixWeekVisitorFollowupStatus } from "../../src/functions/postSixWeekVisitorFollowupStatus";
+import { postSixWeekVisitorFollowupHistoricalCareOutcome } from "../../src/functions/postSixWeekVisitorFollowupHistoricalCareOutcome";
+import { startSixWeekVisitorFollowup, changeSixWeekFollowupStatus, confirmHistoricalSixWeekCareOutcome } from "../../src/services/followups/sixWeekVisitorFollowupCommands";
 import { postSixWeekVisitorFollowupTaskOutcome } from "../../src/functions/postSixWeekVisitorFollowupTaskOutcome";
 import { recordSixWeekTaskOutcome } from "../../src/services/followups/sixWeekVisitorFollowupCommands";
 import { applyActivityIntelligenceResolution } from "../../src/services/followups/applyActivityIntelligenceResolution";
@@ -667,6 +671,105 @@ async function run(): Promise<void> {
       append: async () => { throw new Error("No legacy sync write"); }
     } });
     assert.equal(alternate.synced, false);
+
+    async function manage(roleLabel: string, visitorId: string, accessToken: string | null,
+        action: "start" | "pause" | "resume" | "cancel" | "historical",
+        consent: "granted" | "declined" = "granted", stale = false, ownerStaffId?: string) {
+      const context: any = { log: { error: () => undefined } };
+      let writes = 0;
+      let careWrites = 0;
+      const local = action === "start" ? [] : events.filter(event => event.visitorId === visitorId);
+      if (action === "resume") local.push({
+        visitorId, eventId: "paused-revision", actorId: "synthetic-staff-1",
+        occurredAt: "2026-11-02T12:00:00.000Z", type: "six_week_followup.plan_paused",
+        data: { reason: "Synthetic pause" }
+      });
+      if (action === "historical") local.push({
+        visitorId, eventId: "historical-revision", actorId: "synthetic-staff-1",
+        occurredAt: "2026-11-02T12:00:00.000Z", type: "six_week_followup.task_completed",
+        data: { weekNumber: 6, contactMethod: "call", outcome: "Synthetic historical contact" }
+      });
+      const identity = { resolveSigningKey, readStaffDirectory: async () => [staff({ roleLabel })],
+        readMinistryAreas: async () => areas };
+      const request = {
+        headers: { "x-api-key": settings.HOPE_API_KEY,
+          ...(accessToken ? { authorization: `Bearer ${accessToken}` } : {}),
+          "x-admin-api-key": "synthetic-admin" },
+        params: { visitorId, weekNumber: "6" },
+        body: { action, reason: "Synthetic reason", firstVisitDate: "2026-11-01",
+          contactConsent: true, ownerStaffId, careOutcome: "closed", actorId: "forged",
+          administrativeOverrideVerified: true }
+      };
+      const commands = {
+        readActor: async () => ({ staffId: "synthetic-staff-1", status: "active" as const, roleLabel }),
+        visitorExists: async () => true,
+        readRegistrationConsent: async () => consent,
+        now: () => "2026-12-07T12:00:00.000Z",
+        newEventId: () => "management-event",
+        recordCareEvent: async () => { careWrites++; },
+        repository: {
+          listByVisitor: async () => local,
+          append: async (event: SixWeekFollowupEvent, revision?: string) => {
+            writes++;
+            assert.equal(event.actorId, "synthetic-staff-1");
+            assert.equal(revision, local[local.length - 1].eventId);
+            if (stale) return false;
+            local.push(event);
+            return true;
+          },
+          startConsentProtectedPlan: async (event: SixWeekFollowupEvent) => {
+            writes++;
+            assert.equal(event.actorId, "synthetic-staff-1");
+            assert.equal(event.data.ownerStaffId, null);
+            local.push(event);
+            return "created" as const;
+          },
+          resumeConsentProtectedPlan: async (event: SixWeekFollowupEvent, revision?: string) => {
+            writes++;
+            assert.equal(revision, "paused-revision");
+            if (stale) return "conflict" as const;
+            local.push(event);
+            return "recorded" as const;
+          }
+        }
+      };
+      if (action === "start") await postSixWeekVisitorFollowup(context, request, {
+        identity, startFollowup: (input, deps) => startSixWeekVisitorFollowup(input, { ...commands, ...deps })
+      });
+      else if (action === "historical") await postSixWeekVisitorFollowupHistoricalCareOutcome(context, request, {
+        identity, command: (input, deps) => confirmHistoricalSixWeekCareOutcome(input, { ...commands, ...deps })
+      });
+      else await postSixWeekVisitorFollowupStatus(context, request, {
+        identity, command: (input, deps) => changeSixWeekFollowupStatus(input, { ...commands, ...deps })
+      });
+      return { response: context.res, writes, careWrites };
+    }
+    assert.equal((await manage("Pastor", "queue-new", valid, "start")).response.status, 201);
+    for (const denied of [
+      await manage("Care Team Staff", "queue-new", valid, "start"),
+      await manage("Ministry Leader", "queue-new", valid, "start"),
+      await manage("Pastor", "queue-new", valid, "start", "granted", false, "synthetic-staff-1"),
+      await manage("Care Team Staff", "queue-other", valid, "pause"),
+      await manage("Ministry Leader", "queue-other", valid, "cancel"),
+      await manage("Pastor", "queue-team", valid, "resume"),
+      await manage("Ministry Leader", "queue-team", valid, "historical"),
+      await manage("Admin", "queue-own", valid, "pause"),
+      await manage("Pastor", "queue-own", null, "cancel")
+    ]) {
+      assert([401, 403, 404].includes(denied.response.status));
+      assert.equal(denied.writes, 0);
+      assert.equal(denied.careWrites, 0);
+    }
+    assert.equal((await manage("Pastor", "queue-new", valid, "start", "declined")).response.status, 409);
+    assert.equal((await manage("Care Team Staff", "queue-own", valid, "pause", "declined")).response.status, 202);
+    assert.equal((await manage("Ministry Leader", "queue-team", valid, "cancel")).response.status, 202);
+    assert.equal((await manage("Care Team Staff", "queue-own", valid, "resume")).response.status, 202);
+    assert.equal((await manage("Care Team Staff", "queue-own", valid, "resume", "declined")).response.status, 409);
+    assert.equal((await manage("Care Team Staff", "queue-own", valid, "pause", "granted", true)).response.status, 409);
+    assert.equal((await manage("Care Team Staff", "queue-own", valid, "resume", "granted", true)).response.status, 409);
+    const historical = await manage("Care Team Staff", "queue-own", valid, "historical");
+    assert.equal(historical.response.status, 202);
+    assert.equal(historical.writes, 1);
 
     process.env.FEATURE_ENTRA_SIX_WEEK_QUEUE_AUTHORIZATION = "false";
     const legacy = await queueRequest("Staff", null);

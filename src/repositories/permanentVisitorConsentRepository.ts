@@ -917,9 +917,10 @@ export function createPermanentVisitorConsentRepository(
   }
 
   async function appendStaffPlanResume(
-    event: SixWeekFollowupEvent
+    event: SixWeekFollowupEvent,
+    expectedLastEventId?: string
   ): Promise<"recorded" | "conflict" | "blocked" | "unavailable"> {
-    const result = await appendStaffPlanMutation(event, "resume");
+    const result = await appendStaffPlanMutation(event, "resume", expectedLastEventId);
     return result === "claimed" ? "recorded" : result;
   }
 

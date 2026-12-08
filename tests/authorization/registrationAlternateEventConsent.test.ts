@@ -7,6 +7,8 @@ import { postEngagementEvent, type EngagementEventConsentDependencies } from "..
 import { startSixWeekVisitorFollowup } from "../../src/services/followups/sixWeekVisitorFollowupCommands";
 import { postActivityIntelligenceResolve } from "../../src/functions/postActivityIntelligenceResolve";
 import express from "express";
+import http from "node:http";
+import https from "node:https";
 import type { AddressInfo } from "node:net";
 
 const visitorId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -202,49 +204,67 @@ test("gate-off ownership events and unrelated restrictive events keep their exis
   }
 });
 
-test("Express alternate event routes reject ownership changes before storage", async () => {
-  await withTrustedEnforcement(async () => {
-    const { formationEventsRouter } = await import("../../src/routes/formationEvents");
-    const { formationRouter } = await import("../../src/routes/formation");
-    const { engagementsRouter } = await import("../../src/routes/engagements");
-    const app = express();
-    app.use(express.json());
-    app.use("/phase3", formationEventsRouter);
-    app.use("/envelope", formationRouter);
-    app.use("/engagement", engagementsRouter);
-    const server = app.listen(0, "127.0.0.1");
-    try {
-      await new Promise<void>((resolve, reject) => {
-        server.once("listening", resolve); server.once("error", reject);
-      });
-      const port = (server.address() as AddressInfo).port;
-      for (const route of ["/phase3/formation/events", "/envelope/formation/events",
-        "/engagement/engagements/events", "/engagement/engagements"]) {
-        for (const type of ["FOLLOWUP_ASSIGNED", "FOLLOWUP_UNASSIGNED"]) {
-          const req = request(type, { assigneeId: actorId, trusted: true });
-          req.body.source = { system: "six_week_followup", actorId, role: "Pastor" };
-          const response = await fetch(`http://127.0.0.1:${port}${route}`, {
-            method: "POST", headers: { "content-type": "application/json", "x-api-key": key,
-              "x-hope-staff-actor-id": actorId }, body: JSON.stringify(req.body)
-          });
-          assert.equal(response.status, 403, `${route}: ${type}`);
-        }
-      }
-      process.env.FEATURE_ENTRA_SIX_WEEK_QUEUE_AUTHORIZATION = "false";
+test("Express alternate event routes reject ownership changes before storage", async (t) => {
+  const settings = {
+    STORAGE_CONNECTION_STRING: "UseDevelopmentStorage=true",
+    AzureWebJobsStorage: "UseDevelopmentStorage=true",
+    HOPE_TABLE_AUTH_MODE: "connection-string"
+  };
+  const previous = new Map(Object.keys(settings).map(name => [name, process.env[name]]));
+  Object.assign(process.env, settings);
+  let outboundRequests = 0;
+  try {
+    t.mock.method(http, "request", () => { outboundRequests++; return fail(); });
+    t.mock.method(https, "request", () => { outboundRequests++; return fail(); });
+    await withTrustedEnforcement(async () => {
+      const { formationEventsRouter } = await import("../../src/routes/formationEvents");
+      const { formationRouter } = await import("../../src/routes/formation");
+      const { engagementsRouter } = await import("../../src/routes/engagements");
+      const app = express();
+      app.use(express.json());
+      app.use("/phase3", formationEventsRouter);
+      app.use("/envelope", formationRouter);
+      app.use("/engagement", engagementsRouter);
+      const server = app.listen(0, "127.0.0.1");
       try {
+        await new Promise<void>((resolve, reject) => {
+          server.once("listening", resolve); server.once("error", reject);
+        });
+        const port = (server.address() as AddressInfo).port;
         for (const route of ["/phase3/formation/events", "/envelope/formation/events",
           "/engagement/engagements/events", "/engagement/engagements"]) {
-          const response = await fetch(`http://127.0.0.1:${port}${route}`, {
-            method: "POST", headers: { "content-type": "application/json", "x-api-key": key },
-            body: JSON.stringify({ type: "FOLLOWUP_UNASSIGNED" })
-          });
-          assert.equal(response.status, 400, `${route}: gate-off validation`);
+          for (const type of ["FOLLOWUP_ASSIGNED", "FOLLOWUP_UNASSIGNED"]) {
+            const req = request(type, { assigneeId: actorId, trusted: true });
+            req.body.source = { system: "six_week_followup", actorId, role: "Pastor" };
+            const response = await fetch(`http://127.0.0.1:${port}${route}`, {
+              method: "POST", headers: { "content-type": "application/json", "x-api-key": key,
+                "x-hope-staff-actor-id": actorId }, body: JSON.stringify(req.body)
+            });
+            assert.equal(response.status, 403, `${route}: ${type}`);
+          }
         }
+        process.env.FEATURE_ENTRA_SIX_WEEK_QUEUE_AUTHORIZATION = "false";
+        try {
+          for (const route of ["/phase3/formation/events", "/envelope/formation/events",
+            "/engagement/engagements/events", "/engagement/engagements"]) {
+            const response = await fetch(`http://127.0.0.1:${port}${route}`, {
+              method: "POST", headers: { "content-type": "application/json", "x-api-key": key },
+              body: JSON.stringify({ type: "FOLLOWUP_UNASSIGNED" })
+            });
+            assert.equal(response.status, 400, `${route}: gate-off validation`);
+          }
+        } finally {
+          process.env.FEATURE_ENTRA_SIX_WEEK_QUEUE_AUTHORIZATION = "true";
+        }
+        assert.equal(outboundRequests, 0, "no storage or other outbound HTTP requests");
       } finally {
-        process.env.FEATURE_ENTRA_SIX_WEEK_QUEUE_AUTHORIZATION = "true";
+        await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
       }
-    } finally {
-      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    });
+  } finally {
+    t.mock.restoreAll();
+    for (const [name, value] of previous) {
+      if (value === undefined) delete process.env[name]; else process.env[name] = value;
     }
-  });
+  }
 });

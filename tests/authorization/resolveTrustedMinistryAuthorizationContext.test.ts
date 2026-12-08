@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { postSixWeekVisitorFollowupTaskOutcome } from "../../src/functions/postSixWeekVisitorFollowupTaskOutcome";
+import { recordSixWeekTaskOutcome } from "../../src/services/followups/sixWeekVisitorFollowupCommands";
+import { applyActivityIntelligenceResolution } from "../../src/services/followups/applyActivityIntelligenceResolution";
 import { getSixWeekVisitorFollowup } from "../../src/functions/getSixWeekVisitorFollowup";
 import { postSixWeekVisitorFollowupOwner } from "../../src/functions/postSixWeekVisitorFollowupOwner";
 import { readSixWeekVisitorFollowup } from "../../src/services/followups/readSixWeekVisitorFollowups";
@@ -586,6 +589,84 @@ async function run(): Promise<void> {
       assert.equal(allowed.response.status, 409);
       assert.equal(allowed.commandCalls, 1);
     }
+
+    async function taskRequest(roleLabel: string, visitorId: string, accessToken: string | null,
+        consent: "granted" | "declined" = "granted", conflict = false) {
+      const context: any = { log: { error: () => undefined } };
+      let reads = 0;
+      let writes = 0;
+      let careWrites = 0;
+      const localEvents = [...events];
+      await postSixWeekVisitorFollowupTaskOutcome(context, {
+        headers: { "x-api-key": settings.HOPE_API_KEY,
+          ...(accessToken ? { authorization: `Bearer ${accessToken}` } : {}),
+          "x-admin-api-key": "synthetic-admin" },
+        params: { visitorId, weekNumber: "1" },
+        body: { actorId: "forged", administrativeOverrideVerified: true,
+          disposition: "completed", contactMethod: "none", outcome: "Synthetic task" }
+      }, {
+        identity: { resolveSigningKey, readStaffDirectory: async () => [staff({ roleLabel })],
+          readMinistryAreas: async () => areas },
+        resolveActor: async () => { throw new Error("Legacy actor resolver must not run"); },
+        command: (input, dependencies) => recordSixWeekTaskOutcome(input, {
+          ...dependencies,
+          readActor: async () => ({ staffId: "synthetic-staff-1", status: "active", roleLabel }),
+          readRegistrationConsent: async () => consent,
+          now: () => "2026-12-07T12:00:00.000Z",
+          newEventId: () => "queue-task-1",
+          recordCareEvent: async () => { careWrites++; },
+          repository: {
+            listByVisitor: async id => { reads++; return localEvents.filter(event => event.visitorId === id); },
+            append: async () => { throw new Error("Legacy append must not run"); },
+            recordConsentProtectedTaskOutcome: async (event, revision) => {
+              writes++;
+              assert.equal(event.actorId, "synthetic-staff-1");
+              assert.equal(revision, visitorId + "-owner");
+              if (conflict) return "conflict";
+              localEvents.push(event);
+              return "recorded";
+            }
+          }
+        })
+      });
+      return { response: context.res, reads, writes, careWrites };
+    }
+    const ownTask = await taskRequest("Care Team Staff", "queue-own", valid);
+    assert.equal(ownTask.response.status, 202);
+    assert.equal(ownTask.writes, 1);
+    assert.equal(ownTask.response.body.plan.tasks[0].completedBy, "synthetic-staff-1");
+    for (const denied of [
+      await taskRequest("Care Team Staff", "queue-other", valid),
+      await taskRequest("Ministry Leader", "queue-team", valid),
+      await taskRequest("Pastor", "queue-team", valid),
+      await taskRequest("Pastor", "queue-unscoped", valid),
+      await taskRequest("Admin", "queue-own", valid),
+      await taskRequest("Care Team Staff", "queue-own", null)
+    ]) {
+      assert([401, 403, 404].includes(denied.response.status));
+      assert.equal(denied.writes, 0);
+      assert.equal(denied.careWrites, 0);
+    }
+    const declinedTask = await taskRequest("Care Team Staff", "queue-own", valid, "declined");
+    assert.equal(declinedTask.response.status, 409);
+    assert.equal(declinedTask.writes, 0);
+    const staleTask = await taskRequest("Care Team Staff", "queue-own", valid, "granted", true);
+    assert.equal(staleTask.response.status, 409);
+    assert.equal(staleTask.careWrites, 0);
+    const directBypass = await recordSixWeekTaskOutcome({
+      visitorId: "queue-own", weekNumber: 1, disposition: "completed",
+      contactMethod: "none", outcome: "Synthetic bypass", actorId: "synthetic-staff-1"
+    }, { readActor: async () => { throw new Error("No unverified actor lookup"); } });
+    assert.equal(directBypass.accepted, false);
+    assert.equal(directBypass.status, 403);
+    const alternate = await applyActivityIntelligenceResolution({
+      visitorId: "queue-own", eventId: "synthetic-resolution", actorId: "synthetic-staff-1",
+      type: "NEXT_STEP_COMPLETED", data: { nextStep: "Synthetic" }
+    }, { repository: {
+      listByVisitor: async () => { throw new Error("No legacy sync read"); },
+      append: async () => { throw new Error("No legacy sync write"); }
+    } });
+    assert.equal(alternate.synced, false);
 
     process.env.FEATURE_ENTRA_SIX_WEEK_QUEUE_AUTHORIZATION = "false";
     const legacy = await queueRequest("Staff", null);

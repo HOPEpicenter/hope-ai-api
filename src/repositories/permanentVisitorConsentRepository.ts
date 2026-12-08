@@ -827,6 +827,7 @@ export function createPermanentVisitorConsentRepository(
       const plan = projectSixWeekVisitorFollowup(events);
 
       if (!plan ||
+          (expectedLastEventId !== undefined && plan.lastEventId !== expectedLastEventId) ||
           plan.status === "cancelled" ||
           plan.status === "completed") {
         return "conflict";
@@ -905,10 +906,11 @@ export function createPermanentVisitorConsentRepository(
   }
 
   async function appendStaffTaskOutcome(
-    event: SixWeekFollowupEvent
+    event: SixWeekFollowupEvent,
+    expectedLastEventId?: string
   ): Promise<"recorded" | "conflict" | "blocked" | "unavailable"> {
     const result = await appendStaffPlanMutation(
-      event, "task_outcome"
+      event, "task_outcome", expectedLastEventId
     );
 
     return result === "claimed" ? "recorded" : result;

@@ -7,6 +7,8 @@ import {
 } from "./readLatestRegistrationConsent";
 
 import { randomUUID } from "node:crypto";
+import { getEntraSixWeekQueueAuthorizationConfiguration } from "../../config/entraSixWeekQueueAuthorization";
+import { mayReadSixWeekPlan } from "./readSixWeekVisitorFollowups";
 import type {
   SixWeekCareOutcome,
   SixWeekContactMethod,
@@ -762,6 +764,10 @@ export async function recordSixWeekTaskOutcome(
   }
   if (!actorId) return commandFailure(400, "actorId is required");
 
+  const trusted = dependencies.trustedMinistryActor;
+  if (getEntraSixWeekQueueAuthorizationConfiguration() && trusted === undefined) {
+    return commandFailure(403, "Verified ministry identity is required");
+  }
   const actorResult = await requireActiveActor(actorId, dependencies);
   if (actorResult.failure) return actorResult.failure;
 
@@ -771,12 +777,32 @@ export async function recordSixWeekTaskOutcome(
   );
 
   if (!existing) return commandFailure(404, "Follow-up plan not found");
-  const authorizationFailure = requirePlanOwnerAuthorization(
-    existing,
-    actorResult.actor,
-    input.administrativeOverrideVerified
-  );
-  if (authorizationFailure) return authorizationFailure;
+  if (trusted !== undefined) {
+    if (!trusted || trusted.active !== true || trusted.verifiedStaffId !== actorId ||
+        actorResult.actor.staffId !== actorId ||
+        trusted.role !== resolveTrustedMinistryRole({
+          status: actorResult.actor.status, roleLabel: actorResult.actor.roleLabel ?? null
+        }) || existing.visitorId !== visitorId ||
+        !mayReadSixWeekPlan(existing, trusted)) {
+      return commandFailure(404, "Follow-up plan not found");
+    }
+    // Oversight is not authority to record another person's task.
+    if (existing.ownerStaffId !== actorId) {
+      return commandFailure(403, "Only the assigned follow-up owner may perform this action");
+    }
+    if (!contactWriterHoldEnabled() ||
+        typeof repository.recordConsentProtectedTaskOutcome !== "function") {
+      return commandFailure(503, CONTACT_WRITER_HOLD_MESSAGE);
+    }
+    // Verify permission even before a retry can synchronize Care.
+    const consentFailure = await requireCurrentRegistrationConsent(visitorId, dependencies, true);
+    if (consentFailure) return consentFailure;
+  } else {
+    const authorizationFailure = requirePlanOwnerAuthorization(
+      existing, actorResult.actor, input.administrativeOverrideVerified
+    );
+    if (authorizationFailure) return authorizationFailure;
+  }
   const task = existing.tasks.find(
     item => item.weekNumber === input.weekNumber
   );
@@ -862,6 +888,9 @@ export async function recordSixWeekTaskOutcome(
        input.contactMethod !== "none")) &&
     typeof repository.recordConsentProtectedTaskOutcome === "function";
 
+  if (trusted !== undefined && !coordinatedTask) {
+    return commandFailure(503, CONTACT_WRITER_HOLD_MESSAGE);
+  }
   const consentFailure =
     await requireCurrentRegistrationConsent(
       visitorId, dependencies, coordinatedTask
@@ -898,7 +927,9 @@ export async function recordSixWeekTaskOutcome(
   if (coordinatedTask &&
       repository.recordConsentProtectedTaskOutcome) {
     const write =
-      await repository.recordConsentProtectedTaskOutcome(event);
+      await repository.recordConsentProtectedTaskOutcome(
+        event, trusted !== undefined ? existing.lastEventId : undefined
+      );
 
     if (write === "blocked") {
       return commandFailure(409, "Visitor follow-up permission unavailable");

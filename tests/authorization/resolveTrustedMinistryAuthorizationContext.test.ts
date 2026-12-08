@@ -1,4 +1,9 @@
 import assert from "node:assert/strict";
+import { listVisitors } from "../../src/functions/listVisitors";
+import { getVisitor } from "../../src/functions/getVisitor";
+import { createListVisitorsAdapter } from "../../src/routes/visitors/listVisitorsAdapter";
+import { createGetVisitorAdapter } from "../../src/routes/visitors/getVisitorAdapter";
+import type { VisitorsRepository } from "../../src/repositories";
 import { postSixWeekVisitorFollowup } from "../../src/functions/postSixWeekVisitorFollowup";
 import { postSixWeekVisitorFollowupStatus } from "../../src/functions/postSixWeekVisitorFollowupStatus";
 import { postSixWeekVisitorFollowupHistoricalCareOutcome } from "../../src/functions/postSixWeekVisitorFollowupHistoricalCareOutcome";
@@ -770,6 +775,85 @@ async function run(): Promise<void> {
     const historical = await manage("Care Team Staff", "queue-own", valid, "historical");
     assert.equal(historical.response.status, 202);
     assert.equal(historical.writes, 1);
+
+    async function people(roleLabel: string, accessToken: string | null,
+        visitorId: string | null, express = false, limit = "1") {
+      const reads: string[] = [];
+      let listReads = 0;
+      let scopeReads = 0;
+      const identity = { resolveSigningKey, readStaffDirectory: async () => [staff({ roleLabel })],
+        readMinistryAreas: async () => areas };
+      const scope = { repository: {
+        listAll: async () => { scopeReads++; return events; },
+        listByVisitor: async (id: string) => { scopeReads++; return events.filter(event => event.visitorId === id); }
+      } };
+      const getRecord = async (id: string) => {
+        reads.push(id);
+        return { visitorId: id, name: "Synthetic person", email: "private@example.invalid",
+          phone: "5550100", address1: "Synthetic address", birthday: "2000-01-01",
+          createdAt: "2026-11-01", updatedAt: "2026-11-01" };
+      };
+      const listRecords = async () => {
+        listReads++;
+        return { count: 100, items: [{ ...(await getRecord("queue-other")), isConfiguredSynthetic: false }] };
+      };
+      const request: any = {
+        headers: { "x-api-key": settings.HOPE_API_KEY,
+          ...(accessToken ? { authorization: `Bearer ${accessToken}` } : {}) },
+        params: { id: visitorId, visitorId },
+        query: { limit, role: "pastor", staffId: "another-staff", assignedVisitorIds: "queue-other" }
+      };
+      const context: any = { log: { error: () => undefined } };
+      if (express) {
+        const repository = { getById: getRecord, list: listRecords } as unknown as VisitorsRepository;
+        const res: any = { status: (status: number) => { context.res = { status }; return res; },
+          json: (body: unknown) => { context.res.body = body; return res; } };
+        if (visitorId === null) await createListVisitorsAdapter(repository, { identity, scope })(request, res);
+        else await createGetVisitorAdapter(repository, { identity, scope })(request, res);
+      } else if (visitorId === null) {
+        await listVisitors(context, request, { identity, scope, getRecord, listRecords });
+      } else {
+        await getVisitor(context, request, { identity, scope, getRecord });
+      }
+      return { response: context.res, reads, listReads, scopeReads };
+    }
+    for (const express of [false, true]) {
+      const ownPeople = await people("Care Team Staff", valid, null, express);
+      assert.equal(ownPeople.response.status, 200);
+      assert.equal(ownPeople.response.body.count, 2);
+      assert.equal(ownPeople.response.body.items.length, 1);
+      assert.deepEqual([...ownPeople.reads].sort(), ["queue-own", "queue-own-restricted"]);
+      assert.equal(ownPeople.listReads, 0);
+      assert.equal(ownPeople.response.body.items[0].email, undefined);
+      const teamPeople = await people("Ministry Leader", valid, null, express);
+      assert.equal(teamPeople.response.body.count, 3);
+      assert.deepEqual([...teamPeople.reads].sort(), ["queue-own", "queue-own-restricted", "queue-team"]);
+      const pastorPeople = await people("Pastor", valid, null, express);
+      assert.equal(pastorPeople.response.body.count, 100);
+      assert.equal(pastorPeople.scopeReads, 0);
+      const ownPerson = await people("Care Team Staff", valid, "queue-own", express);
+      assert.equal(ownPerson.response.status, 200);
+      const basic = express ? ownPerson.response.body : ownPerson.response.body.visitor;
+      assert.equal(basic.visitorId, "queue-own");
+      for (const field of ["email", "phone", "address1", "birthday"]) assert.equal(basic[field], undefined);
+      for (const denied of [
+        await people("Care Team Staff", valid, "queue-other", express),
+        await people("Ministry Leader", valid, "queue-unscoped", express),
+        await people("Care Team Staff", valid, "not-found", express)
+      ]) {
+        assert.equal(denied.response.status, 404);
+        assert.equal(denied.reads.length, 0);
+      }
+      for (const denied of [
+        await people("Pastor", null, null, express),
+        await people("Admin", valid, "queue-own", express)
+      ]) {
+        assert([401, 403].includes(denied.response.status));
+        assert.equal(denied.reads.length, 0);
+        assert.equal(denied.scopeReads, 0);
+        assert.equal(denied.listReads, 0);
+      }
+    }
 
     process.env.FEATURE_ENTRA_SIX_WEEK_QUEUE_AUTHORIZATION = "false";
     const legacy = await queueRequest("Staff", null);

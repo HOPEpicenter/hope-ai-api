@@ -1,3 +1,4 @@
+import { authorizeCompositePersonRead, type CompositePersonReadDependencies } from "../_shared/authorizeCompositePersonRead";
 
 function mapProfile(entity: any) {
   if (!entity) return null;
@@ -39,7 +40,7 @@ import {
   CorrectionReplayUnavailableError
 } from "../_shared/formation";
 
-export async function getVisitorFormationProfile(context: any, req: any): Promise<void> {
+export async function getVisitorFormationProfile(context: any, req: any, dependencies: CompositePersonReadDependencies = {}): Promise<void> {
   try {
     const auth = requireApiKeyForFunction(req);
     if (!auth.ok) {
@@ -58,6 +59,13 @@ export async function getVisitorFormationProfile(context: any, req: any): Promis
         headers: { "content-type": "application/json; charset=utf-8" },
         body: { ok: false, error: "visitorId is required" }
       };
+      return;
+    }
+
+    const authority = await authorizeCompositePersonRead(req, dependencies);
+    if (!authority.ok) {
+      context.res = { status: authority.status,
+        headers: { "content-type": "application/json; charset=utf-8" }, body: authority.body };
       return;
     }
 

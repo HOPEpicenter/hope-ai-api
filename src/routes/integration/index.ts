@@ -1,3 +1,4 @@
+import { authorizeCompositePersonRead, type CompositePersonReadDependencies } from "../../functions/_shared/authorizeCompositePersonRead";
 import { Router } from "express";
 import { requireApiKey } from "../../shared/auth/requireApiKey";
 import { validateTimelineQueryV1 } from "../../contracts/timeline.v1";
@@ -116,19 +117,21 @@ integrationRouter.get("/integration/timeline/global", async (req, res, next) => 
  * Phase 4 aggregation reads are additive and default to disabled.
  * Existing integration routes remain unchanged.
  */
-async function respondWithPhase4Aggregate(
+export async function respondWithPhase4Aggregate(
   req: any,
   res: any,
   next: any,
-  select: (aggregate: any) => Record<string, unknown>
+  select: (aggregate: any) => Record<string, unknown>,
+  dependencies: CompositePersonReadDependencies & {
+    readAggregate?: typeof import("../../services/aggregation/readPhase4Aggregate").readPhase4Aggregate;
+  } = {}
 ) {
   try {
-    const {
-      Phase4AggregationDisabledError,
-      readPhase4Aggregate
-    } = await import("../../services/aggregation/readPhase4Aggregate");
+    const authority = await authorizeCompositePersonRead(req, dependencies);
+    if (!authority.ok) return res.status(authority.status).json(authority.body);
 
-    const aggregate = await readPhase4Aggregate(String(req.params.id ?? ""));
+    const { readPhase4Aggregate } = await import("../../services/aggregation/readPhase4Aggregate");
+    const aggregate = await (dependencies.readAggregate ?? readPhase4Aggregate)(String(req.params.id ?? ""));
     return res.status(200).json({ ok: true, ...select(aggregate) });
   } catch (error) {
     const { Phase4AggregationDisabledError } =

@@ -1,3 +1,4 @@
+import { authorizeCompositePersonRead, type CompositePersonReadDependencies } from "../_shared/authorizeCompositePersonRead";
 import { requireApiKeyForFunction } from "../_shared/apiKey";
 import { readCanonicalVisitorDashboardCard } from "../../services/dashboard/readCanonicalVisitorDashboardCard";
 import {
@@ -12,7 +13,9 @@ import {
   logFunctionError
 } from "../../shared/observability/functionObservability";
 
-export async function getVisitorDashboardCard(context: any, req: any): Promise<void> {
+export async function getVisitorDashboardCard(context: any, req: any, dependencies: CompositePersonReadDependencies & {
+  readCard?: typeof readCanonicalVisitorDashboardCard;
+} = {}): Promise<void> {
   const requestId = getRequestId(req);
 
   try {
@@ -27,17 +30,19 @@ export async function getVisitorDashboardCard(context: any, req: any): Promise<v
       return;
     }
 
-    const visibility =
-      await readHighRiskStaffVisibility(req);
+    const authority = await authorizeCompositePersonRead(req, dependencies);
+    if (!authority.ok) {
+      context.res = { status: authority.status,
+        headers: { "content-type": "application/json; charset=utf-8" }, body: authority.body };
+      return;
+    }
 
+    const visibility = authority.enforced
+      ? { ok: true as const, canViewHighRiskAlerts: true }
+      : await readHighRiskStaffVisibility(req);
     if (!visibility.ok) {
-      context.res = {
-        status: visibility.status,
-        headers: {
-          "content-type": "application/json; charset=utf-8"
-        },
-        body: visibility.body
-      };
+      context.res = { status: visibility.status,
+        headers: { "content-type": "application/json; charset=utf-8" }, body: visibility.body };
       return;
     }
 
@@ -52,7 +57,7 @@ export async function getVisitorDashboardCard(context: any, req: any): Promise<v
     }
 
     const canonicalCard =
-      await readCanonicalVisitorDashboardCard(visitorId);
+      await (dependencies.readCard ?? readCanonicalVisitorDashboardCard)(visitorId);
 
     const card =
       redactDashboardPastoralRisk(

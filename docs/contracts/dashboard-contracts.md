@@ -75,10 +75,24 @@ visibility. Historical records are not automatically assigned an area.
 With trusted enforcement enabled, Ministry Leaders may read limited Care
 information and basic People Directory identity for verified current
 assignments in their currently led areas, as well as their own assignments.
-Staff remain limited to their own assignments. Care assignment, reassignment
-and unassignment remain Pastor-only; area read scope does not grant contact,
-registration-history, Person360 or mutation authority. Enforcement remains
-default-off, and this contract does not add concurrency protection.
+Staff remain limited to their own assignments. The dedicated Care assignment,
+reassignment and unassignment routes remain Pastor-only under trusted
+enforcement; area read scope does not grant contact, registration-history,
+Person360 or mutation authority. Enforcement remains default-off, and this
+contract does not add concurrency protection.
+
+Ministry Leader Care management remains on hold. With trusted enforcement
+enabled, generic formation and engagement event routes reject
+`FOLLOWUP_ASSIGNED` and `FOLLOWUP_UNASSIGNED` before writing; the activity
+resolution path for assigning a Care owner is also held. The dedicated
+Pastor-only Care commands remain available, including restrictive removal
+without granted contact consent. Bulk Care mutations remain held under trusted
+enforcement. Gate-off behavior is unchanged.
+
+Formation events and profiles are stored separately from protected Care
+receipts. These route holds do not create an atomic Care ownership revision or
+fence delayed cross-table projection and replay. Scoped management remains
+disabled until an authoritative concurrency boundary is implemented.
 
 ### GET /api/dashboard/followups
 

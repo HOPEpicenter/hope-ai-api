@@ -1,4 +1,5 @@
 import { requireApiKeyForFunction } from "./_shared/apiKey";
+import { holdAlternateCareOwnership } from "../services/authorization/holdAlternateCareOwnership";
 import {
   ensureFormationTables,
   getFormationEventsTableClient,
@@ -241,6 +242,14 @@ export async function postActivityIntelligenceResolve(
         error: !definition ? "Unsupported opportunity segment" : "visitorId is required"
       });
       return;
+    }
+
+    if (segment === "connected-without-care-owner") {
+      const ownershipHold = holdAlternateCareOwnership("FOLLOWUP_ASSIGNED");
+      if (ownershipHold) {
+        respond(context, ownershipHold.status, ownershipHold.body);
+        return;
+      }
     }
 
     const validated = validateBody(req?.body);

@@ -14,6 +14,7 @@ import { recordFormationEventV1 } from "../_shared/formation";
 import {
   resolveFormationMutationActorAuthorization
 } from "../../services/authorization/formationMutationActor";
+import { holdAlternateCareOwnership } from "../../services/authorization/holdAlternateCareOwnership";
 
 const service = new EngagementsService(new EngagementEventsRepository());
 
@@ -43,6 +44,11 @@ export async function postEngagementEvent(context: any, req: any, dependencies: 
     }
 
     const body = req?.body ?? {};
+    const ownershipHold = holdAlternateCareOwnership(body?.type);
+    if (ownershipHold) {
+      context.res = { ...ownershipHold, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } };
+      return;
+    }
     const parsed = validateEngagementEventEnvelopeV1Strict(body);
 
     if (!parsed.ok) {

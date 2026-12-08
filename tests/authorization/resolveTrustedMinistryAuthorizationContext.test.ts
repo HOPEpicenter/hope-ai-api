@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { postCareCandidateAssign } from "../../src/functions/postCareCandidateAssign";
+import { postFormationEvent } from "../../src/functions/postFormationEvent";
+import { postEngagementEvent } from "../../src/functions/postEngagementEvent";
 import { postCareCandidateUnassign } from "../../src/functions/postCareCandidateUnassign";
 import { postCareCandidateAssignBulk } from "../../src/functions/postCareCandidateAssignBulk";
 import { postCareCandidateUnassignBulk } from "../../src/functions/postCareCandidateUnassignBulk";
@@ -434,6 +436,24 @@ async function run(): Promise<void> {
     assert.throws(() => getEntraSixWeekQueueAuthorizationConfiguration({
       ...settings, HOPE_ENTRA_ALLOWED_CLIENT_APP_IDS: OTHER_CLIENT
     }));
+    for (const roleLabel of ["Staff", "Ministry Leader", "Pastor"]) {
+      const verified = await resolve(valid, [staff({ roleLabel })], areas);
+      assert.equal(verified.result.active, true);
+      for (const type of ["FOLLOWUP_ASSIGNED", "FOLLOWUP_UNASSIGNED"]) {
+        const request = { headers: { "x-api-key": settings.HOPE_API_KEY, authorization: `Bearer ${valid}` },
+          body: { v: 1, eventId: "evt-" + "c".repeat(32),
+            visitorId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", type,
+            occurredAt: new Date().toISOString(), source: { system: "synthetic", actorId: verified.result.verifiedStaffId },
+            data: { assigneeId: "synthetic-staff-1" } } };
+        const fail = async (): Promise<never> => { throw new Error("Ownership guard must run before dependencies"); };
+        for (const handle of [postFormationEvent, postEngagementEvent]) {
+          const context: any = { log: { warn() {}, error() {} } };
+          await handle(context, request, { authorizeActor: fail, ensureTables: fail,
+            recordFormation: fail, appendEngagement: fail, readRegistrationConsent: fail });
+          assert.equal(context.res.status, 403, `${roleLabel}: ${type}`);
+        }
+      }
+    }
     const events: SixWeekFollowupEvent[] = [];
     for (const [visitorId, ownerStaffId, areaId] of [
       ["queue-own", "synthetic-staff-1", "led-area"],

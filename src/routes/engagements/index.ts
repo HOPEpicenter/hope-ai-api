@@ -10,6 +10,7 @@ import { engagementsRiskRouter } from "./risk";
 import { requireApiKey } from "../../shared/auth/requireApiKey";
 import { EngagementRepository } from "../../storage/engagementRepository";
 import { EngagementSummaryRepository } from "../../storage/engagementSummaryRepository";
+import { holdAlternateCareOwnership } from "../../services/authorization/holdAlternateCareOwnership";
 
 export const engagementsRouter = Router();
 
@@ -25,6 +26,8 @@ const engagementSummaryRepo = new EngagementSummaryRepository();
 engagementsRouter.post("/engagements", async (req, res) => {
   try {
     const { id, visitorId, type, channel, notes, occurredAt } = req.body ?? {};
+    const ownershipHold = holdAlternateCareOwnership(type);
+    if (ownershipHold) return res.status(ownershipHold.status).set("cache-control", "no-store").json(ownershipHold.body);
 
     if (!visitorId || typeof visitorId !== "string") {
       return res.status(400).json({ ok: false, error: "visitorId is required" });

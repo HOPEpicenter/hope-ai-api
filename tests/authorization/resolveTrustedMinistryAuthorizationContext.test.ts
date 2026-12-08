@@ -1,4 +1,10 @@
 import assert from "node:assert/strict";
+import { getCareCandidates } from "../../src/functions/getCareCandidates";
+import { getCareCandidate } from "../../src/functions/getCareCandidate";
+import { getCareSummary } from "../../src/functions/getCareSummary";
+import { getCareExport } from "../../src/functions/getCareExport";
+import { authorizeCareRead } from "../../src/functions/_shared/authorizeCareRead";
+import type { FunctionFormationProfileEntity } from "../../src/functions/_shared/formation";
 import { getVisitorRegistrationHistory } from "../../src/functions/getVisitorRegistrationHistory";
 import type { VisitorRegistrationFamilyHistoryResult } from "../../src/services/visitors/readCanonicalVisitorRegistrationFamilyHistory";
 import { authorizeCompositePersonRead } from "../../src/functions/_shared/authorizeCompositePersonRead";
@@ -1023,7 +1029,83 @@ async function run(): Promise<void> {
       else process.env.FEATURE_PERMANENT_VISITOR_CARE_ASSIGNMENT = previousCareFlag;
     }
 
+    const careStamp = "2026-11-01T12:00:00.000Z";
+    const careProfiles: FunctionFormationProfileEntity[] = [
+      ["care-own", "synthetic-staff-1"], ["care-own-second", "synthetic-staff-1"],
+      ["care-other", "another-staff"], ["care-unverified", "synthetic-staff-1"],
+      ["care-terminal", "synthetic-staff-1"], ["care-synthetic", "synthetic-staff-1"]
+    ].map(([id, owner]) => ({
+      partitionKey: "VISITOR", rowKey: id, visitorId: id, assignedTo: owner,
+      lastFollowupAssignedAt: careStamp, lastFollowupOutcomeNotes: "Synthetic private notes",
+      ...(id === "care-terminal" ? { lastFollowupOutcome: "closed", lastFollowupOutcomeAt: careStamp } : {})
+    }));
+    async function careRead(kind: "list" | "detail" | "summary" | "export", roleLabel: string,
+        accessToken: string | null, id = "care-own", spoof = false, cursor?: string) {
+      const calls = { pages: 0, profiles: 0, receipts: [] as string[], visitors: [] as string[] };
+      const identity = { resolveSigningKey, readStaffDirectory: async () => [staff({ roleLabel })],
+        readMinistryAreas: async () => areas };
+      const scope = {
+        listPage: async () => { calls.pages++; return { items: careProfiles, cursor: null }; },
+        readProfile: async (visitorId: string) => { calls.profiles++; return careProfiles.find(x => x.visitorId === visitorId) ?? null; },
+        verifyAssignment: async (profile: FunctionFormationProfileEntity) => {
+          calls.receipts.push(profile.visitorId); return profile.visitorId !== "care-unverified";
+        },
+        readVisitor: async (visitorId: string) => {
+          calls.visitors.push(visitorId);
+          return { visitorId, name: visitorId === "care-synthetic" ? "Test User" : "Sample Person",
+            email: visitorId === "care-synthetic" ? "test@example.com" : "sample@example.org",
+            createdAt: careStamp, updatedAt: careStamp };
+        }
+      };
+      const req: any = { params: { visitorId: id }, query: { limit: "1", ...(cursor ? { cursor } : {}) },
+        headers: { "x-api-key": settings.HOPE_API_KEY,
+          ...(accessToken ? { authorization: `Bearer ${accessToken}` } : {}),
+          ...(spoof ? { "x-hope-staff-actor-id": "another-staff" } : {}) } };
+      const context: any = { log: { error: () => undefined } };
+      if (kind === "list") await getCareCandidates(context, req, { identity, scope });
+      else if (kind === "detail") await getCareCandidate(context, req, { identity, scope });
+      else if (kind === "summary") await getCareSummary(context, req, { identity, scope });
+      else await getCareExport(context, req, { identity });
+      return { response: context.res, calls };
+    }
+    for (const role of ["Care Team Staff", "Ministry Leader"]) {
+      const list = await careRead("list", role, valid);
+      assert.equal(list.response.status, 200);
+      assert.equal(list.response.body.count, 1);
+      assert.equal(list.response.body.summary.totalCandidates, 2);
+      assert.equal(list.response.body.items[0].assignedTo, "synthetic-staff-1");
+      assert.equal(list.response.body.items[0].canonicalRiskScore, undefined);
+      assert.equal(list.response.body.items[0].lastFollowupOutcomeNotes, undefined);
+      assert(!list.calls.receipts.includes("care-other"));
+      assert(!list.calls.receipts.includes("care-terminal"));
+      assert(!list.calls.visitors.includes("care-unverified"));
+      const next = await careRead("list", role, valid, "care-own", false, list.response.body.nextCursor);
+      assert.equal(next.response.status, 200);
+      assert.equal(next.response.body.count, 1);
+      assert.notEqual(next.response.body.items[0].visitorId, list.response.body.items[0].visitorId);
+      const summary = await careRead("summary", role, valid);
+      assert.equal(summary.response.body.summary.totalCandidates, 2);
+      assert.equal((await careRead("detail", role, valid)).response.status, 200);
+      for (const id of ["care-other", "care-unverified", "care-terminal", "missing", "care-synthetic"]) {
+        const denied = await careRead("detail", role, valid, id);
+        assert.equal(denied.response.status, 404);
+      }
+      assert.equal((await careRead("export", role, valid)).response.status, 403);
+      assert.equal((await careRead("list", role, valid, "care-own", false, "care-other")).response.status, 400);
+    }
+    for (const kind of ["list", "detail", "summary", "export"] as const) {
+      for (const denied of [await careRead(kind, "Admin", valid), await careRead(kind, "Pastor", null),
+        await careRead(kind, "Pastor", valid, "care-own", true)]) {
+        assert([401, 403].includes(denied.response.status));
+        assert.equal(denied.calls.pages + denied.calls.profiles + denied.calls.receipts.length + denied.calls.visitors.length, 0);
+      }
+    }
+    const pastorCare = await authorizeCareRead({ headers: { "x-api-key": settings.HOPE_API_KEY,
+      authorization: `Bearer ${valid}` } }, { identity: { resolveSigningKey, readStaffDirectory: async () => [staff({ roleLabel: "Pastor" })] } });
+    assert(pastorCare.ok && pastorCare.actor?.role === "pastor");
+
     process.env.FEATURE_ENTRA_SIX_WEEK_QUEUE_AUTHORIZATION = "false";
+    assert.deepEqual(await authorizeCareRead({}), { ok: true, actor: null });
     assert.deepEqual(await authorizeCompositePersonRead({}, {}), { ok: true, enforced: false });
     const legacy = await queueRequest("Staff", null);
     assert.equal(legacy.response.status, 200);

@@ -1,3 +1,5 @@
+import { authorizeCareRead, type CareReadIdentityDependencies } from "../_shared/authorizeCareRead";
+import { readScopedCareCandidate, type ScopedCareDependencies } from "../../services/care/readScopedCare";
 import { requireApiKeyForFunction } from "../_shared/apiKey";
 import {
   ensureTable,
@@ -43,7 +45,8 @@ async function listAllFormationProfiles(
 
 export async function getCareCandidate(
   context: any,
-  req: any
+  req: any,
+  dependencies: CareReadIdentityDependencies & { scope?: ScopedCareDependencies } = {}
 ): Promise<void> {
   const auth = requireApiKeyForFunction(req);
 
@@ -70,6 +73,18 @@ export async function getCareCandidate(
       return;
     }
 
+    const authority = await authorizeCareRead(req, dependencies);
+    if (!authority.ok) {
+      context.res = { status: authority.status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" }, body: authority.body };
+      return;
+    }
+    if (authority.actor && authority.actor.role !== "pastor") {
+      const item = await readScopedCareCandidate(authority.actor, visitorId, dependencies.scope);
+      context.res = { status: item ? 200 : 404,
+        headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
+        body: item ? { ok: true, requestId, found: true, item } : { ok: false, error: "not found" } };
+      return;
+    }
     const visitor = await getVisitorById(visitorId);
 
     if (!visitor) {

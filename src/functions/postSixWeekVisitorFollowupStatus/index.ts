@@ -1,4 +1,7 @@
 import { requireApiKeyForFunction } from "../_shared/apiKey";
+import { requireAuthenticatedMinistryActor } from "../_shared/authenticatedMinistryActor";
+import { getEntraSixWeekQueueAuthorizationConfiguration } from "../../config/entraSixWeekQueueAuthorization";
+import type { ResolveTrustedMinistryAuthorizationContextDependencies } from "../../services/authorization/resolveTrustedMinistryAuthorizationContext";
 import { resolveSixWeekActorAuthorization } from "../_shared/sixWeekStaffActor";
 import {
   changeSixWeekFollowupStatus
@@ -12,6 +15,7 @@ import {
 type HttpDependencies = {
   resolveActor?: typeof resolveSixWeekActorAuthorization;
   command?: typeof changeSixWeekFollowupStatus;
+  identity?: ResolveTrustedMinistryAuthorizationContextDependencies;
 };
 
 export async function postSixWeekVisitorFollowupStatus(
@@ -34,6 +38,24 @@ export async function postSixWeekVisitorFollowupStatus(
     }
 
     const body = req?.body ?? {};
+    const configuration = getEntraSixWeekQueueAuthorizationConfiguration();
+    if (configuration) {
+      const verified = await requireAuthenticatedMinistryActor(req, configuration, dependencies.identity);
+      if (!verified.ok) {
+        context.res = { status: verified.status,
+          headers: { "content-type": "application/json; charset=utf-8" }, body: verified.body };
+        return;
+      }
+      const result = await (dependencies.command ?? changeSixWeekFollowupStatus)({
+        visitorId: req?.params?.visitorId,
+        action: body.action, reason: body.reason,
+        actorId: verified.actor.verifiedStaffId
+      }, { trustedMinistryActor: verified.actor });
+      context.res = { status: result.status, headers: { "content-type": "application/json; charset=utf-8" },
+        body: result.accepted ? { ok: true, requestId, ...result } :
+          { ok: false, requestId, error: result.error } };
+      return;
+    }
     const actorAuth = await (dependencies.resolveActor ?? resolveSixWeekActorAuthorization)(req);
 
     if (!actorAuth.ok) {

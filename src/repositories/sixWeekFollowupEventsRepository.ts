@@ -1,5 +1,5 @@
 import {
-  isPublicVisitorConsentWithdrawal
+  isPublicVisitorConsentWithdrawal, projectSixWeekVisitorFollowup
 } from "../domain/followups/projectSixWeekVisitorFollowup";
 
 import { assertContactWriterNotHeld, contactWriterHoldEnabled } from "../services/followups/permanentVisitorContactWriterHold";
@@ -127,7 +127,8 @@ export class SixWeekFollowupEventsRepository {
   }
 
   async resumeConsentProtectedPlan(
-    event: SixWeekFollowupEvent
+    event: SixWeekFollowupEvent,
+    expectedLastEventId?: string
   ): Promise<"recorded" | "conflict" | "blocked" | "unavailable"> {
     if (!contactWriterHoldEnabled()) return "unavailable";
 
@@ -138,7 +139,7 @@ export class SixWeekFollowupEventsRepository {
 
     return createPermanentVisitorConsentRepository(
       table, true
-    ).appendStaffPlanResume(event);
+    ).appendStaffPlanResume(event, expectedLastEventId);
   }
 
   async recordConsentProtectedTaskOutcome(
@@ -157,7 +158,10 @@ export class SixWeekFollowupEventsRepository {
     ).appendStaffTaskOutcome(event, expectedLastEventId);
   }
 
-  async append(event: SixWeekFollowupEvent): Promise<boolean> {
+  async append(event: SixWeekFollowupEvent, expectedLastEventId?: string): Promise<boolean> {
+    if (expectedLastEventId !== undefined && !contactWriterHoldEnabled()) {
+      throw new Error("Plan revision requires coordinated writer");
+    }
     assertContactWriterNotHeld("six_week", event.type, event.data);
     const table: TableClient = await this.tableFor();
 
@@ -177,6 +181,19 @@ export class SixWeekFollowupEventsRepository {
           throw new Error("Canonical plan checkpoint unavailable");
         }
 
+        if (expectedLastEventId !== undefined) {
+          const escaped = event.visitorId.replace(/'/g, "''");
+          const events: SixWeekFollowupEvent[] = [];
+          for await (const row of table.listEntities<SixWeekFollowupEventEntity>({
+            queryOptions: { filter: `PartitionKey eq '${escaped}'` }
+          })) {
+            if (row.rowKey?.startsWith("consent-v1:")) continue;
+            if (row.visitorId !== event.visitorId) return false;
+            events.push(fromEntity(row));
+          }
+          const plan = projectSixWeekVisitorFollowup(events);
+          if (!plan || plan.lastEventId !== expectedLastEventId) return false;
+        }
         await table.submitTransaction([
           ["update", toSixWeekFollowupEventEntity(fromEntity(start)),
             "Replace", { etag: start.etag }],
@@ -190,7 +207,7 @@ export class SixWeekFollowupEventsRepository {
 
       return true;
     } catch (error: any) {
-      if (isConflict(error)) return false;
+      if (isConflict(error) || (expectedLastEventId !== undefined && Number(error?.statusCode) === 412)) return false;
       throw error;
     }
   }

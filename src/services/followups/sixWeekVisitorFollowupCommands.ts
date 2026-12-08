@@ -320,8 +320,14 @@ async function appendAndProject(params: {
   event: SixWeekFollowupEvent;
   asOf: string;
   successStatus: number;
+  expectedLastEventId?: string;
 }): Promise<SixWeekFollowupCommandResult> {
-  const created = await params.repository.append(params.event);
+  const created = params.expectedLastEventId === undefined
+    ? await params.repository.append(params.event)
+    : await params.repository.append(params.event, params.expectedLastEventId);
+  if (!created && params.expectedLastEventId !== undefined) {
+    return commandFailure(409, "Follow-up plan changed; reload before continuing");
+  }
   const events = await params.repository.listByVisitor(
     params.event.visitorId
   );
@@ -372,6 +378,14 @@ export async function startSixWeekVisitorFollowup(
     return commandFailure(400, "preferredContactMethod is invalid");
   }
 
+  const trusted = dependencies.trustedMinistryActor;
+  if (getEntraSixWeekQueueAuthorizationConfiguration() && trusted === undefined) {
+    return commandFailure(403, "Verified ministry identity is required");
+  }
+  if (trusted !== undefined && (!trusted || !trusted.active ||
+      trusted.verifiedStaffId !== actorId || trusted.role !== "pastor" || ownerStaffId !== null)) {
+    return commandFailure(403, "Verified pastor must start an unassigned follow-up plan");
+  }
   const exists = await (
     dependencies.visitorExists ?? defaultVisitorExists
   )(visitorId);
@@ -380,6 +394,11 @@ export async function startSixWeekVisitorFollowup(
 
   const actorResult = await requireActiveActor(actorId, dependencies);
   if (actorResult.failure) return actorResult.failure;
+  if (trusted !== undefined && (actorResult.actor.staffId !== actorId ||
+      resolveTrustedMinistryRole({ status: actorResult.actor.status,
+        roleLabel: actorResult.actor.roleLabel ?? null }) !== "pastor")) {
+    return commandFailure(403, "Verified pastor authority is required");
+  }
 
   if (ownerStaffId) {
     const assigneeFailure = await requireActiveAssignee(
@@ -395,6 +414,7 @@ export async function startSixWeekVisitorFollowup(
     contactWriterHoldEnabled() &&
     typeof repository.startConsentProtectedPlan === "function";
 
+  if (trusted !== undefined && !coordinatedStart) return commandFailure(503, CONTACT_WRITER_HOLD_MESSAGE);
   const consentFailure = await requireCurrentRegistrationConsent(
     visitorId, dependencies, coordinatedStart
   );
@@ -554,6 +574,9 @@ export async function assignSixWeekFollowupOwner(
   if (actorResult.failure) return actorResult.failure;
 
   const trusted = dependencies.trustedMinistryActor;
+  if (getEntraSixWeekQueueAuthorizationConfiguration() && trusted === undefined) {
+    return commandFailure(403, "Verified ministry identity is required");
+  }
   if (trusted !== undefined && (!trusted || trusted.active !== true ||
       trusted.verifiedStaffId !== actorId || actorResult.actor.staffId !== actorId ||
       trusted.role !== resolveTrustedMinistryRole({
@@ -1028,6 +1051,10 @@ export async function confirmHistoricalSixWeekCareOutcome(
   }
   if (!actorId) return commandFailure(400, "actorId is required");
 
+  const trusted = dependencies.trustedMinistryActor;
+  if (getEntraSixWeekQueueAuthorizationConfiguration() && trusted === undefined) {
+    return commandFailure(403, "Verified ministry identity is required");
+  }
   const actorResult = await requireActiveActor(actorId, dependencies);
   if (actorResult.failure) return actorResult.failure;
 
@@ -1036,12 +1063,24 @@ export async function confirmHistoricalSixWeekCareOutcome(
   const plan = projectSixWeekVisitorFollowup(events);
 
   if (!plan) return commandFailure(404, "Follow-up plan not found");
-  const authorizationFailure = requirePlanOwnerAuthorization(
-    plan,
-    actorResult.actor,
-    input.administrativeOverrideVerified
-  );
-  if (authorizationFailure) return authorizationFailure;
+  if (trusted !== undefined) {
+    if (!trusted || trusted.active !== true || trusted.verifiedStaffId !== actorId ||
+        actorResult.actor.staffId !== actorId ||
+        trusted.role !== resolveTrustedMinistryRole({
+          status: actorResult.actor.status, roleLabel: actorResult.actor.roleLabel ?? null
+        }) || plan.visitorId !== visitorId || !mayReadSixWeekPlan(plan, trusted)) {
+      return commandFailure(404, "Follow-up plan not found");
+    }
+    if (true && plan.ownerStaffId !== actorId) {
+      return commandFailure(403, "Only the assigned follow-up owner may perform this action");
+    }
+    if (!contactWriterHoldEnabled()) return commandFailure(503, CONTACT_WRITER_HOLD_MESSAGE);
+  } else {
+    const authorizationFailure = requirePlanOwnerAuthorization(
+      plan, actorResult.actor, input.administrativeOverrideVerified
+    );
+    if (authorizationFailure) return authorizationFailure;
+  }
 
   const taskEvent = events.find(
     event =>
@@ -1063,6 +1102,11 @@ export async function confirmHistoricalSixWeekCareOutcome(
   );
 
   if (existingConfirmation) {
+    if (trusted !== undefined &&
+        (existingConfirmation.data.careOutcome !== careOutcome ||
+         (existingConfirmation.data.notes ?? null) !== notes)) {
+      return commandFailure(409, "Recorded care outcome differs");
+    }
     await syncHistoricalSixWeekTaskCareOutcomeToCare(
       taskEvent,
       existingConfirmation,
@@ -1101,10 +1145,8 @@ export async function confirmHistoricalSixWeekCareOutcome(
   };
 
   const result = await appendAndProject({
-    repository,
-    asOf: occurredAt,
-    successStatus: 202,
-    event
+    repository, asOf: occurredAt, successStatus: 202, event,
+    expectedLastEventId: trusted !== undefined ? plan.lastEventId : undefined
   });
 
   if (!result.accepted) return result;
@@ -1135,6 +1177,10 @@ export async function changeSixWeekFollowupStatus(
     return commandFailure(400, "reason is required for pause or cancel");
   }
 
+  const trusted = dependencies.trustedMinistryActor;
+  if (getEntraSixWeekQueueAuthorizationConfiguration() && trusted === undefined) {
+    return commandFailure(403, "Verified ministry identity is required");
+  }
   const actorResult = await requireActiveActor(actorId, dependencies);
   if (actorResult.failure) return actorResult.failure;
 
@@ -1144,12 +1190,24 @@ export async function changeSixWeekFollowupStatus(
   );
 
   if (!existing) return commandFailure(404, "Follow-up plan not found");
-  const authorizationFailure = requirePlanOwnerAuthorization(
-    existing,
-    actorResult.actor,
-    input.administrativeOverrideVerified
-  );
-  if (authorizationFailure) return authorizationFailure;
+  if (trusted !== undefined) {
+    if (!trusted || trusted.active !== true || trusted.verifiedStaffId !== actorId ||
+        actorResult.actor.staffId !== actorId ||
+        trusted.role !== resolveTrustedMinistryRole({
+          status: actorResult.actor.status, roleLabel: actorResult.actor.roleLabel ?? null
+        }) || existing.visitorId !== visitorId || !mayReadSixWeekPlan(existing, trusted)) {
+      return commandFailure(404, "Follow-up plan not found");
+    }
+    if ((input.action === "resume" || trusted.role === "staff") && existing.ownerStaffId !== actorId) {
+      return commandFailure(403, "Only the assigned follow-up owner may perform this action");
+    }
+    if (!contactWriterHoldEnabled()) return commandFailure(503, CONTACT_WRITER_HOLD_MESSAGE);
+  } else {
+    const authorizationFailure = requirePlanOwnerAuthorization(
+      existing, actorResult.actor, input.administrativeOverrideVerified
+    );
+    if (authorizationFailure) return authorizationFailure;
+  }
   if (existing.status === "completed" || existing.status === "cancelled") {
     return commandFailure(409, "Follow-up plan is closed");
   }
@@ -1169,6 +1227,7 @@ export async function changeSixWeekFollowupStatus(
     typeof repository.resumeConsentProtectedPlan === "function";
 
   if (input.action === "resume") {
+    if (trusted !== undefined && !coordinatedResume) return commandFailure(503, CONTACT_WRITER_HOLD_MESSAGE);
     const consentFailure =
       await requireCurrentRegistrationConsent(
         visitorId, dependencies, coordinatedResume
@@ -1198,7 +1257,9 @@ export async function changeSixWeekFollowupStatus(
   };
 
   if (coordinatedResume && repository.resumeConsentProtectedPlan) {
-    const result = await repository.resumeConsentProtectedPlan(event);
+    const result = await repository.resumeConsentProtectedPlan(
+      event, trusted !== undefined ? existing.lastEventId : undefined
+    );
 
     if (result === "blocked") {
       return commandFailure(409, "Current visitor consent does not permit resumption");
@@ -1235,6 +1296,7 @@ export async function changeSixWeekFollowupStatus(
     repository,
     asOf: occurredAt,
     successStatus: 202,
-    event
+    event,
+    expectedLastEventId: trusted !== undefined ? existing.lastEventId : undefined
   });
 }

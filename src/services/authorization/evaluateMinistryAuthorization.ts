@@ -129,6 +129,22 @@ export function evaluateMinistryAuthorization(
     }
   }
 
+  // A Six-Week plan is a specific work item. An assignment to the same
+  // person in another workflow must never grant access to this plan.
+  if (action === "six_week.view") {
+    if (actor.role === "staff" &&
+        typeof resource.ownerStaffId === "string" &&
+        resource.ownerStaffId === actor.verifiedStaffId) {
+      return {
+        allowed: true,
+        policyVersion: MINISTRY_AUTHORIZATION_POLICY_VERSION,
+        scope: "assigned_work",
+        reason: "assigned_work"
+      };
+    }
+    return deny(actor.role === "staff" ? "unassigned_work" : "out_of_scope");
+  }
+
   const assignments = actor.assignedVisitorIds;
 
   if (

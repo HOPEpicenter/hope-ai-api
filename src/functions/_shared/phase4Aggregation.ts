@@ -1,3 +1,4 @@
+import { authorizeCompositePersonRead, type CompositePersonReadDependencies } from "./authorizeCompositePersonRead";
 import { requireApiKeyForFunction } from "./apiKey";
 import {
   Phase4AggregationDisabledError,
@@ -13,7 +14,7 @@ export async function handlePhase4AggregationRead(
   context: any,
   req: any,
   select: (aggregate: any) => Record<string, unknown>,
-  dependencies: {
+  dependencies: CompositePersonReadDependencies & {
     readAggregate?: typeof readPhase4Aggregate;
   } = {}
 ): Promise<void> {
@@ -37,6 +38,13 @@ export async function handlePhase4AggregationRead(
         headers: { "content-type": "application/json; charset=utf-8" },
         body: apiErrorBody("VALIDATION_ERROR", "visitorId is required", requestId)
       };
+      return;
+    }
+
+    const authority = await authorizeCompositePersonRead(req, dependencies);
+    if (!authority.ok) {
+      context.res = { status: authority.status,
+        headers: { "content-type": "application/json; charset=utf-8" }, body: authority.body };
       return;
     }
 

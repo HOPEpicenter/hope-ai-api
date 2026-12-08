@@ -1,7 +1,8 @@
+import { authorizeCompositePersonRead, type CompositePersonReadDependencies } from "../../functions/_shared/authorizeCompositePersonRead";
 import type { Request, Response, NextFunction } from "express";
 import { readCanonicalVisitorSummary } from "../../services/visitors/readCanonicalVisitorSummary";
 
-export function createGetVisitorSummaryAdapter() {
+export function createGetVisitorSummaryAdapter(dependencies: CompositePersonReadDependencies = {}) {
   return async function getVisitorSummary(req: Request, res: Response, next: NextFunction) {
     try {
       const visitorIdRaw = req.params.id;
@@ -13,6 +14,9 @@ export function createGetVisitorSummaryAdapter() {
           error: "visitorId is required",
         });
       }
+
+      const authority = await authorizeCompositePersonRead(req, dependencies);
+      if (!authority.ok) return res.status(authority.status).json(authority.body);
 
       const summary = await readCanonicalVisitorSummary(visitorId);
 

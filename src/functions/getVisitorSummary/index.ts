@@ -1,3 +1,4 @@
+import { authorizeCompositePersonRead, type CompositePersonReadDependencies } from "../_shared/authorizeCompositePersonRead";
 import { requireApiKeyForFunction } from "../_shared/apiKey";
 import {
   getFormationProfilesTableClient,
@@ -5,7 +6,7 @@ import {
 } from "../_shared/formation";
 import { readCanonicalVisitorNarrative } from "../../services/visitors/readCanonicalVisitorNarrative";
 
-export async function getVisitorSummary(context: any, req: any): Promise<void> {
+export async function getVisitorSummary(context: any, req: any, dependencies: CompositePersonReadDependencies = {}): Promise<void> {
   try {
     const auth = requireApiKeyForFunction(req);
     if (!auth.ok) {
@@ -25,6 +26,13 @@ export async function getVisitorSummary(context: any, req: any): Promise<void> {
         headers: { "content-type": "application/json; charset=utf-8" },
         body: { ok: false, error: "visitorId is required" }
       };
+      return;
+    }
+
+    const authority = await authorizeCompositePersonRead(req, dependencies);
+    if (!authority.ok) {
+      context.res = { status: authority.status,
+        headers: { "content-type": "application/json; charset=utf-8" }, body: authority.body };
       return;
     }
 

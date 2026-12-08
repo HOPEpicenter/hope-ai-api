@@ -1,4 +1,14 @@
 import assert from "node:assert/strict";
+import { authorizeCompositePersonRead } from "../../src/functions/_shared/authorizeCompositePersonRead";
+import { handlePhase4AggregationRead } from "../../src/functions/_shared/phase4Aggregation";
+import { getVisitorSummary } from "../../src/functions/getVisitorSummary";
+import { getVisitorDashboardCard } from "../../src/functions/getVisitorDashboardCard";
+import { getVisitorFormationProfile } from "../../src/functions/getVisitorFormationProfile";
+import { getVisitorActivityInsights } from "../../src/functions/getVisitorActivityInsights";
+import { createGetVisitorSummaryAdapter } from "../../src/routes/visitors/createGetVisitorSummaryAdapter";
+import { createGetVisitorDashboardCardAdapter } from "../../src/routes/visitors/createGetVisitorDashboardCardAdapter";
+import { createGetVisitorFormationProfileAdapter } from "../../src/routes/visitors/createGetVisitorFormationProfileAdapter";
+import { respondWithPhase4Aggregate } from "../../src/routes/integration";
 import { listVisitors } from "../../src/functions/listVisitors";
 import { getVisitor } from "../../src/functions/getVisitor";
 import { createListVisitorsAdapter } from "../../src/routes/visitors/listVisitorsAdapter";
@@ -855,7 +865,70 @@ async function run(): Promise<void> {
       }
     }
 
+    async function compositeRead(roleLabel: string, accessToken: string | null, spoof = false) {
+      const identity = { resolveSigningKey, readStaffDirectory: async () => [staff({ roleLabel })],
+        readMinistryAreas: async () => areas };
+      const req: any = {
+        headers: { "x-api-key": settings.HOPE_API_KEY,
+          ...(accessToken ? { authorization: `Bearer ${accessToken}` } : {}),
+          ...(spoof ? { "x-hope-staff-actor-id": "another-staff" } : {}),
+          "x-admin-api-key": "synthetic-admin" },
+        params: { id: "queue-own" },
+        query: { role: "pastor", assignedVisitorIds: "queue-own" }
+      };
+      return { identity, req };
+    }
+    for (const [role, accessToken, spoof, status] of [
+      ["Care Team Staff", valid, false, 403],
+      ["Ministry Leader", valid, false, 403],
+      ["Admin", valid, false, 403],
+      ["Pastor", null, false, 401],
+      ["Pastor", valid, true, 403]
+    ] as const) {
+      const { identity, req } = await compositeRead(role, accessToken, spoof);
+      let reads = 0;
+      const fail = async () => { reads++; throw new Error("Denied composite read must not reach storage"); };
+      for (const handler of [getVisitorSummary, getVisitorFormationProfile, getVisitorActivityInsights]) {
+        const context: any = { log: { error: () => undefined } };
+        await handler(context, req, { identity });
+        assert.equal(context.res.status, status);
+      }
+      const card: any = { log: { error: () => undefined } };
+      await getVisitorDashboardCard(card, req, { identity, readCard: fail });
+      assert.equal(card.res.status, status);
+      const aggregate: any = { log: { error: () => undefined } };
+      await handlePhase4AggregationRead(aggregate, req, x => ({ aggregate: x }), { identity, readAggregate: fail });
+      assert.equal(aggregate.res.status, status);
+      const response: any = {};
+      const res: any = { status: (code: number) => { response.status = code; return res; },
+        json: (body: unknown) => { response.body = body; return res; } };
+      const next = (error: unknown) => { throw error; };
+      await createGetVisitorSummaryAdapter({ identity })(req, res, next);
+      assert.equal(response.status, status);
+      await createGetVisitorDashboardCardAdapter({ identity, readCard: fail })(req, res);
+      assert.equal(response.status, status);
+      await createGetVisitorFormationProfileAdapter({ readByMemberId: fail } as any, { identity })(req, res);
+      assert.equal(response.status, status);
+      await respondWithPhase4Aggregate(req, res, next, x => ({ aggregate: x }), { identity, readAggregate: fail });
+      assert.equal(response.status, status);
+      assert.equal(reads, 0);
+    }
+    const pastorComposite = await compositeRead("Pastor", valid);
+    assert.deepEqual(await authorizeCompositePersonRead(pastorComposite.req, pastorComposite), { ok: true, enforced: true });
+    let aggregateReads = 0;
+    const readSyntheticAggregate = (async (id: string) => {
+      aggregateReads++;
+      assert.equal(id, "queue-own");
+      return { visitorId: id };
+    }) as typeof import("../../src/services/aggregation/readPhase4Aggregate").readPhase4Aggregate;
+    const pastorAggregate: any = { log: { error: () => undefined } };
+    await handlePhase4AggregationRead(pastorAggregate, pastorComposite.req, x => ({ aggregate: x }),
+      { identity: pastorComposite.identity, readAggregate: readSyntheticAggregate });
+    assert.equal(pastorAggregate.res.status, 200);
+    assert.equal(aggregateReads, 1);
+
     process.env.FEATURE_ENTRA_SIX_WEEK_QUEUE_AUTHORIZATION = "false";
+    assert.deepEqual(await authorizeCompositePersonRead({}, {}), { ok: true, enforced: false });
     const legacy = await queueRequest("Staff", null);
     assert.equal(legacy.response.status, 200);
     assert.equal(legacy.response.body.count, 4);

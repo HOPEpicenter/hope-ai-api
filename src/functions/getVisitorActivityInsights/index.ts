@@ -1,3 +1,4 @@
+import { authorizeCompositePersonRead, type CompositePersonReadDependencies } from "../_shared/authorizeCompositePersonRead";
 import { requireApiKeyForFunction } from "../_shared/apiKey";
 import { IntegrationService } from "../../services/integration/integrationService";
 import { EngagementEventsRepository } from "../../repositories/engagementEventsRepository";
@@ -77,7 +78,7 @@ function summarizeActivity(items: any[], windowDays: number) {
   };
 }
 
-export async function getVisitorActivityInsights(context: any, req: any): Promise<void> {
+export async function getVisitorActivityInsights(context: any, req: any, dependencies: CompositePersonReadDependencies = {}): Promise<void> {
   try {
     const auth = requireApiKeyForFunction(req);
     if (!auth.ok) {
@@ -97,6 +98,13 @@ export async function getVisitorActivityInsights(context: any, req: any): Promis
         headers: { "content-type": "application/json; charset=utf-8" },
         body: { ok: false, error: "visitorId is required" }
       };
+      return;
+    }
+
+    const authority = await authorizeCompositePersonRead(req, dependencies);
+    if (!authority.ok) {
+      context.res = { status: authority.status,
+        headers: { "content-type": "application/json; charset=utf-8" }, body: authority.body };
       return;
     }
 

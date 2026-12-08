@@ -1,3 +1,8 @@
+import { requireAuthenticatedMinistryActor } from "../_shared/authenticatedMinistryActor";
+import { getEntraSixWeekQueueAuthorizationConfiguration } from "../../config/entraSixWeekQueueAuthorization";
+import type { ResolveTrustedMinistryAuthorizationContextDependencies } from "../../services/authorization/resolveTrustedMinistryAuthorizationContext";
+import { readScopedPerson, type PeopleScopeDependencies } from "../../services/authorization/readScopedPeople";
+import { getVisitorById } from "../_shared/visitorsRepository";
 import { requireApiKeyForFunction } from "../_shared/apiKey";
 import { canAssignCareOwner } from "../../services/authorization/pastoralAuthorization";
 import {
@@ -12,6 +17,9 @@ import { contactWriterHoldEnabled } from "../../services/followups/permanentVisi
 import { readLatestRegistrationConsent } from "../../services/followups/readLatestRegistrationConsent";
 
 type Dependencies = {
+  identity?: ResolveTrustedMinistryAuthorizationContextDependencies;
+  scope?: PeopleScopeDependencies;
+  getRecord?: typeof getVisitorById;
   readStaff?: Parameters<typeof readHighRiskStaffVisibility>[1];
   readHistory?: typeof readCanonicalVisitorRegistrationFamilyHistory;
   readConsent?: typeof readLatestRegistrationConsent;
@@ -23,8 +31,10 @@ type Dependencies = {
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
 /** Staff-only read. Never accepts public visitor bridge credentials as authority.
- * The trusted dashboard supplies the canonical actor header with its server key.
- * Child names/age groups use the existing pastoral visibility boundary.
+ * The coordinated gate requires independently verified delegated identity.
+ * Scoped nonpastoral reads disclose attendance counts but not child identities
+ * or unrelated personal registration details. The disabled gate preserves
+ * the legacy wire contract and actor boundary.
  */
 export async function getVisitorRegistrationHistory(
   context: any, req: any, deps: Dependencies = {}
@@ -47,8 +57,27 @@ export async function getVisitorRegistrationHistory(
   try {
     const auth = requireApiKeyForFunction(req);
     if (!auth.ok) { reply(auth.status, auth.body); return; }
-    const visibility = await readHighRiskStaffVisibility(req, deps.readStaff);
-    if (!visibility.ok) { reply(visibility.status, visibility.body); return; }
+    const configuration = getEntraSixWeekQueueAuthorizationConfiguration();
+    let verifiedActor: import("../../contracts/ministryAuthorizationPolicy.v1").MinistryAuthorizationContextV1 | undefined;
+    let childDetailsVisible: boolean;
+    let mayAssignCare: boolean;
+    if (configuration) {
+      const verified = await requireAuthenticatedMinistryActor(req, configuration, deps.identity);
+      if (!verified.ok) { reply(verified.status, verified.body); return; }
+      verifiedActor = verified.actor;
+      if (!["pastor", "ministry_leader", "staff"].includes(verifiedActor.role)) {
+        reply(403, { ok: false, error: "Unauthorized" }); return;
+      }
+      childDetailsVisible = verifiedActor.role === "pastor";
+      // Until Care has its own scoped assignment boundary, do not advertise
+      // the capability to nonpastoral actors.
+      mayAssignCare = verifiedActor.role === "pastor";
+    } else {
+      const visibility = await readHighRiskStaffVisibility(req, deps.readStaff);
+      if (!visibility.ok) { reply(visibility.status, visibility.body); return; }
+      childDetailsVisible = visibility.canViewHighRiskAlerts;
+      mayAssignCare = canAssignCareOwner(visibility.actor);
+    }
     if (String(req?.method ?? "").toUpperCase() !== "GET") {
       reply(405, { ok: false, error: "METHOD_NOT_ALLOWED" }); return;
     }
@@ -56,6 +85,12 @@ export async function getVisitorRegistrationHistory(
     if (typeof visitorId !== "string" || !ID.test(visitorId)) {
       reply(400, { ok: false, error: "INVALID_VISITOR_ID" }); return;
     }
+    if (verifiedActor) {
+      const person = await readScopedPerson(verifiedActor, visitorId,
+        deps.getRecord ?? getVisitorById, deps.scope);
+      if (!person) { reply(404, { ok: false, error: "NOT_FOUND" }); return; }
+    }
+    const basicHistoryOnly = verifiedActor !== undefined && verifiedActor.role !== "pastor";
     const history = await (deps.readHistory ?? readCanonicalVisitorRegistrationFamilyHistory)(visitorId);
     if (history.status !== "ready") { unavailable(); return; }
     const decision = await (deps.readConsent ?? readLatestRegistrationConsent)(visitorId);
@@ -77,9 +112,9 @@ export async function getVisitorRegistrationHistory(
         serviceId: item.serviceId,
         recordedAt: item.recordedAt,
         visitType: item.visitType,
-        churchHome: item.churchHome,
-        interests: item.interests,
-        invitedBy: item.invitedBy,
+        churchHome: basicHistoryOnly ? null : item.churchHome,
+        interests: basicHistoryOnly ? [] : item.interests,
+        invitedBy: basicHistoryOnly ? null : item.invitedBy,
         contactConsentAtRegistration: item.contactConsentAtRegistration,
         familyAttendance: family.status === "recorded" ? {
           status: family.status,
@@ -87,7 +122,7 @@ export async function getVisitorRegistrationHistory(
           childCount: family.childCount,
           purpose: family.purpose,
           relationshipStatus: family.relationshipStatus,
-          ...(visibility.canViewHighRiskAlerts ? { children: family.children.map(child => ({
+          ...(childDetailsVisible ? { children: family.children.map(child => ({
             firstName: child.firstName, ageGroup: child.ageGroup
           })) } : {})
         } : { status: "not_confirmed" }
@@ -103,7 +138,7 @@ export async function getVisitorRegistrationHistory(
     if (contactWriterHoldEnabled() &&
         process.env.FEATURE_PERMANENT_VISITOR_CARE_ASSIGNMENT === "true" &&
         decision === "granted" &&
-        canAssignCareOwner(visibility.actor)) {
+        mayAssignCare) {
 
       const cutover =
         process.env.HOPE_PERMANENT_VISITOR_CONSENT_CUTOVER;
@@ -138,10 +173,11 @@ export async function getVisitorRegistrationHistory(
     reply(200, {
       ok: true, visitorId, currentConsent,
       ...(careAssignment ? { careAssignment } : {}),
-      ...(contactWriterHoldEnabled() && decision === "granted"
+      ...(contactWriterHoldEnabled() && decision === "granted" &&
+          (!verifiedActor || verifiedActor.role === "pastor")
         ? { sixWeekEnrollment: "consent_protected_staff" }
         : {}),
-      childDetailsVisible: visibility.canViewHighRiskAlerts,
+      childDetailsVisible,
       history: { status: "ready", registrationCount: history.registrationCount, truncated: history.truncated, items }
     });
   } catch {

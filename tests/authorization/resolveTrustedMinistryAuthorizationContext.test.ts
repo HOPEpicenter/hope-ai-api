@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { getVisitorRegistrationHistory } from "../../src/functions/getVisitorRegistrationHistory";
+import type { VisitorRegistrationFamilyHistoryResult } from "../../src/services/visitors/readCanonicalVisitorRegistrationFamilyHistory";
 import { authorizeCompositePersonRead } from "../../src/functions/_shared/authorizeCompositePersonRead";
 import { handlePhase4AggregationRead } from "../../src/functions/_shared/phase4Aggregation";
 import { getVisitorSummary } from "../../src/functions/getVisitorSummary";
@@ -926,6 +928,100 @@ async function run(): Promise<void> {
       { identity: pastorComposite.identity, readAggregate: readSyntheticAggregate });
     assert.equal(pastorAggregate.res.status, 200);
     assert.equal(aggregateReads, 1);
+
+    const previousHistoryFlag = process.env.FEATURE_PERMANENT_VISITOR_REGISTRATION_HISTORY;
+    const previousCareFlag = process.env.FEATURE_PERMANENT_VISITOR_CARE_ASSIGNMENT;
+    process.env.FEATURE_PERMANENT_VISITOR_REGISTRATION_HISTORY = "true";
+    process.env.FEATURE_PERMANENT_VISITOR_CARE_ASSIGNMENT = "true";
+    try {
+      const stamp = "2026-11-01T12:00:00.000Z";
+      const sample: VisitorRegistrationFamilyHistoryResult = {
+        status: "ready", registrationCount: 1, truncated: false,
+        items: [{
+          submissionId: "11111111-1111-4111-8111-111111111111", serviceId: "visit-2026-11-01",
+          recordedAt: stamp, visitType: "first", churchHome: "looking", interests: ["prayer"],
+          invitedBy: "Synthetic Inviter", contactConsentAtRegistration: true,
+          familyAttendance: { status: "recorded", recordedAt: stamp, childCount: 1,
+            children: [{ firstName: "Synthetic Child", ageGroup: "6-11" }],
+            purpose: "general_church_attendance", relationshipStatus: "guardian_declared_unverified" }
+        }]
+      };
+      async function registration(roleLabel: string, accessToken: string | null, id: string,
+          spoof = false, consent: "granted" | "declined" = "declined") {
+        const calls = { profile: 0, scope: 0, history: 0, consent: 0, care: 0, legacy: 0 };
+        const identity = { resolveSigningKey, readStaffDirectory: async () => [staff({ roleLabel })],
+          readMinistryAreas: async () => areas };
+        const scope = { repository: {
+          listAll: async () => { throw new Error("Unexpected full assignment scan"); },
+          listByVisitor: async (visitorId: string) => { calls.scope++; return events.filter(event => event.visitorId === visitorId); }
+        } };
+        const context: any = {};
+        await getVisitorRegistrationHistory(context, {
+          method: "GET", params: { id },
+          headers: { "x-api-key": settings.HOPE_API_KEY,
+            ...(accessToken ? { authorization: `Bearer ${accessToken}` } : {}),
+            ...(spoof ? { "x-hope-staff-actor-id": "another-staff" } : {}) },
+          query: { role: "pastor", assignedVisitorIds: id }
+        }, {
+          identity, scope,
+          getRecord: async visitorId => {
+            calls.profile++;
+            if (visitorId === "missing-profile") return null;
+            return { visitorId, name: "Synthetic Visitor", createdAt: stamp, updatedAt: stamp };
+          },
+          readStaff: async () => { calls.legacy++; throw new Error("Legacy actor fallback"); },
+          readHistory: async () => { calls.history++; return sample; },
+          readConsent: async () => { calls.consent++; return consent; },
+          readCareAuthority: async () => { calls.care++; throw new Error("Synthetic unavailable"); }
+        });
+        assert.equal(context.res.headers["cache-control"], "no-store");
+        assert.equal(calls.legacy, 0);
+        return { response: context.res, calls };
+      }
+      const pastor = await registration("Pastor", valid, "queue-other");
+      assert.equal(pastor.response.status, 200);
+      assert.equal(pastor.response.body.childDetailsVisible, true);
+      assert.equal(pastor.response.body.history.items[0].familyAttendance.children[0].firstName, "Synthetic Child");
+      assert.equal(pastor.response.body.currentConsent, "declined");
+      assert.equal(pastor.calls.scope, 0);
+      for (const [role, id] of [["Care Team Staff", "queue-own"], ["Ministry Leader", "queue-team"]]) {
+        const scoped = await registration(role, valid, id, false, "granted");
+        assert.equal(scoped.response.status, 200);
+        assert.equal(scoped.response.body.childDetailsVisible, false);
+        const item = scoped.response.body.history.items[0];
+        assert.equal(item.familyAttendance.childCount, 1);
+        assert.equal(item.familyAttendance.children, undefined);
+        assert.equal(item.churchHome, null);
+        assert.deepEqual(item.interests, []);
+        assert.equal(item.invitedBy, null);
+        assert.equal(scoped.response.body.sixWeekEnrollment, undefined);
+        assert.equal(scoped.response.body.careAssignment, undefined);
+        assert.equal(scoped.calls.care, 0);
+        assert.equal(scoped.calls.history, 1);
+      }
+      for (const denied of [
+        await registration("Staff", valid, "queue-other"),
+        await registration("Ministry Leader", valid, "queue-unscoped"),
+        await registration("Ministry Leader", valid, "queue-other"),
+        await registration("Pastor", valid, "missing-profile")
+      ]) {
+        assert.equal(denied.response.status, 404);
+        assert.equal(denied.calls.history + denied.calls.consent + denied.calls.care, 0);
+      }
+      for (const denied of [
+        await registration("Pastor", null, "queue-own"),
+        await registration("Pastor", valid, "queue-own", true),
+        await registration("Admin", valid, "queue-own")
+      ]) {
+        assert([401, 403].includes(denied.response.status));
+        assert.equal(denied.calls.profile + denied.calls.scope + denied.calls.history + denied.calls.consent, 0);
+      }
+    } finally {
+      if (previousHistoryFlag === undefined) delete process.env.FEATURE_PERMANENT_VISITOR_REGISTRATION_HISTORY;
+      else process.env.FEATURE_PERMANENT_VISITOR_REGISTRATION_HISTORY = previousHistoryFlag;
+      if (previousCareFlag === undefined) delete process.env.FEATURE_PERMANENT_VISITOR_CARE_ASSIGNMENT;
+      else process.env.FEATURE_PERMANENT_VISITOR_CARE_ASSIGNMENT = previousCareFlag;
+    }
 
     process.env.FEATURE_ENTRA_SIX_WEEK_QUEUE_AUTHORIZATION = "false";
     assert.deepEqual(await authorizeCompositePersonRead({}, {}), { ok: true, enforced: false });

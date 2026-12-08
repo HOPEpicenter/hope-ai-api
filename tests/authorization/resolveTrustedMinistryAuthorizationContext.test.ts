@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { requireAuthenticatedMinistryActor } from "../../src/functions/_shared/authenticatedMinistryActor";
 import {
   createLocalJWKSet,
   exportJWK,
@@ -244,6 +245,96 @@ async function run(): Promise<void> {
       }),
       /Delegated ministry identity configuration is required/
     );
+  }
+
+  // Real signed synthetic token exercises the shared HTTP parser and
+  // the existing cryptographic/canonical identity resolver together.
+  const previousApiKey = process.env.HOPE_API_KEY;
+  process.env.HOPE_API_KEY = "synthetic-ministry-api-key";
+  try {
+    let reads: number = 0;
+    const dependencies = {
+      resolveSigningKey,
+      readStaffDirectory: async () => {
+        reads++;
+        return [staff({ roleLabel: "Care Team Staff" })];
+      }
+    };
+    const headers = {
+      "x-api-key": "synthetic-ministry-api-key",
+      authorization: `Bearer ${valid}`
+    };
+    const accepted = await requireAuthenticatedMinistryActor(
+      { headers, body: { role: "pastor" }, query: { role: "pastor" } },
+      configuration(), dependencies
+    );
+    assert.deepEqual(accepted, {
+      ok: true,
+      actor: {
+        verifiedStaffId: "synthetic-staff-1", role: "staff", active: true,
+        ledMinistryAreaIds: [], assignedVisitorIds: []
+      }
+    });
+    assert.equal(reads, 1);
+    const matching = await requireAuthenticatedMinistryActor(
+      { headers: { ...headers, "x-hope-staff-actor-id": "synthetic-staff-1" } },
+      configuration(), dependencies
+    );
+    assert.equal(matching.ok, true);
+
+    for (const request of [
+      { headers: { "x-hope-staff-actor-id": "synthetic-staff-1",
+          "x-api-key": headers["x-api-key"] } },
+      { headers: { ...headers, "x-api-key": "wrong" } },
+      { headers: { ...headers, authorization: "Basic abc" } },
+      { headers: { ...headers, authorization: `Bearer ${valid}, Bearer ${valid}` } },
+      { headers, rawHeaders: ["Authorization", headers.authorization,
+          "authorization", headers.authorization] },
+      { headers, rawHeaders: ["Authorization", "Bearer wrong.token.value"] },
+      { headers: { ...headers, "x-hope-staff-actor-id": ["synthetic-staff-1"] } },
+      { headers: { ...headers, "x-hope-staff-actor-id": "" } },
+      { headers: { ...headers, "x-hope-staff-actor-id": "synthetic-staff-1",
+          "X-HOPE-STAFF-ACTOR-ID": "synthetic-staff-1" } }
+    ]) {
+      const before: number = reads;
+      const result = await requireAuthenticatedMinistryActor(
+        request, configuration(), dependencies
+      );
+      assert.equal(result.ok, false);
+      assert.equal(reads, before, "Malformed requests must not read staff");
+    }
+    for (const extra of [
+      { "x-hope-staff-actor-id": "other-staff" },
+      { "x-hope-admin-actor-id": "other-admin" }
+    ]) {
+      assert.equal((await requireAuthenticatedMinistryActor(
+        { headers: { ...headers, ...extra } }, configuration(), dependencies
+      )).ok, false);
+    }
+    const adminHeaders = await requireAuthenticatedMinistryActor(
+      { headers: { ...headers, "x-admin-api-key": "synthetic-admin",
+          "x-hope-admin-actor-id": "synthetic-staff-1" } },
+      configuration(), dependencies
+    );
+    assert.deepEqual(adminHeaders, accepted, "Admin headers never grant ministry authority");
+    const wrongToken = await token({ clientId: OTHER_CLIENT });
+    const before: number = reads;
+    assert.equal((await requireAuthenticatedMinistryActor(
+      { headers: { ...headers, authorization: `Bearer ${wrongToken}` } },
+      configuration(), dependencies
+    )).ok, false);
+    assert.equal(reads, before);
+    assert.equal((await requireAuthenticatedMinistryActor(
+      { headers }, configuration(),
+      { resolveSigningKey, readStaffDirectory: async () => [staff({ status: "inactive" })] }
+    )).ok, false);
+    assert.equal((await requireAuthenticatedMinistryActor(
+      { headers }, configuration(),
+      { resolveSigningKey, readStaffDirectory: async () => { throw new Error("synthetic storage failure"); } }
+    )).ok, false);
+  } finally {
+    if (previousApiKey === undefined) delete process.env.HOPE_API_KEY;
+    else process.env.HOPE_API_KEY = previousApiKey;
   }
 
   console.log("resolveTrustedMinistryAuthorizationContext.test.ts passed");

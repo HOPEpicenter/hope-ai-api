@@ -50,9 +50,10 @@ async function assessPlanVisibility(
 }
 
 async function mayExposeActionablePlan(
-  plan: SixWeekVisitorFollowupPlan
+  plan: SixWeekVisitorFollowupPlan,
+  readConsent = readLatestRegistrationConsent
 ): Promise<boolean> {
-  const visibility = await assessPlanVisibility(plan);
+  const visibility = await assessPlanVisibility(plan, readConsent);
 
   if (visibility === "unverified") {
     throw new Error("Current registration consent could not be verified");
@@ -95,6 +96,22 @@ export type SixWeekFollowupReadDependencies = {
   trustedMinistryActor?: MinistryAuthorizationContextV1;
 };
 
+export function mayReadSixWeekPlan(
+  plan: SixWeekVisitorFollowupPlan,
+  actor: MinistryAuthorizationContextV1
+): boolean {
+  return evaluateMinistryAuthorization({
+    actor,
+    action: "six_week.view",
+    resource: {
+      visitorId: plan.visitorId,
+      responsibleMinistryAreaId: plan.responsibleMinistryAreaId ?? null,
+      ownerStaffId: plan.ownerStaffId,
+      confidentiality: "standard"
+    }
+  }).allowed;
+}
+
 function normalizeAsOf(value?: string): string {
   const normalized = String(value ?? "").trim();
 
@@ -127,7 +144,14 @@ export async function readSixWeekVisitorFollowup(
     normalizeAsOf(asOf)
   );
 
-  if (plan && !(await mayExposeActionablePlan(plan))) {
+  if (plan && dependencies.trustedMinistryActor !== undefined &&
+      (plan.visitorId !== normalizedVisitorId ||
+        !mayReadSixWeekPlan(plan, dependencies.trustedMinistryActor))) {
+    // Match the missing-record response; do not disclose existence or consent.
+    return null;
+  }
+
+  if (plan && !(await mayExposeActionablePlan(plan, dependencies.readRegistrationConsent))) {
     // Not a missing plan: do not imply that a new plan may be started.
     throw new Error("Follow-up permission withdrawn; plan needs reconciliation");
   }
@@ -167,16 +191,7 @@ export async function readSixWeekVisitorFollowupQueue(
     (plan.status === "active" || plan.status === "paused") &&
     !isConfiguredSyntheticVisitorId(plan.visitorId) &&
     (dependencies.trustedMinistryActor === undefined ||
-      evaluateMinistryAuthorization({
-        actor: dependencies.trustedMinistryActor,
-        action: "six_week.view",
-        resource: {
-          visitorId: plan.visitorId,
-          responsibleMinistryAreaId: plan.responsibleMinistryAreaId ?? null,
-          ownerStaffId: plan.ownerStaffId,
-          confidentiality: "standard"
-        }
-      }).allowed)
+      mayReadSixWeekPlan(plan, dependencies.trustedMinistryActor))
   );
 
   // Keep verified work available without granting permission to

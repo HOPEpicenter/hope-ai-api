@@ -488,20 +488,47 @@ async function canAssignOwner(
 export async function readSixWeekOwnerOptions(
   plan: SixWeekVisitorFollowupPlan,
   actorId: string,
-  administrativeOverrideVerified?: true
+  administrativeOverrideVerified?: true,
+  dependencies: Pick<SixWeekFollowupCommandDependencies, "trustedMinistryActor" | "readMinistryAreas" | "readRegistrationConsent"> & {
+    readStaffDirectory?: typeof readCanonicalStaffDirectory;
+  } = {}
 ): Promise<Array<{ staffId: string; displayName: string; roleLabel: string | null }>> {
-  // Legacy owner-option callers cannot authorize an explicitly scoped plan.
-  // The authenticated, scoped options path will be integrated with HTTP enforcement.
-  if (plan.responsibleMinistryAreaId ||
+  const trusted = dependencies.trustedMinistryActor;
+  if (trusted !== undefined && (!trusted || trusted.active !== true ||
+      trusted.verifiedStaffId !== actorId ||
+      (trusted.role !== "pastor" && trusted.role !== "ministry_leader") ||
+      !contactWriterHoldEnabled() ||
+      (trusted.role === "ministry_leader" &&
+        (!plan.responsibleMinistryAreaId ||
+          !trusted.ledMinistryAreaIds.includes(plan.responsibleMinistryAreaId))))) return [];
+  if ((trusted === undefined && plan.responsibleMinistryAreaId) ||
       plan.status === "completed" || plan.status === "cancelled" ||
-      await requireCurrentRegistrationConsent(plan.visitorId, {}, true)) {
+      await requireCurrentRegistrationConsent(plan.visitorId, dependencies, true)) {
     return [];
   }
 
-  const staff = (await readCanonicalStaffDirectory())
-    .filter(identity => identity.status === "active");
+  const directory = await (dependencies.readStaffDirectory ?? readCanonicalStaffDirectory)();
+  const staff = directory.filter(identity => identity.status === "active" &&
+    directory.filter(item => item.staffId === identity.staffId).length === 1);
   const actor = staff.find(identity => identity.staffId === actorId);
   if (!actor) return [];
+
+  if (trusted !== undefined) {
+    if (resolveTrustedMinistryRole(actor) !== trusted.role) return [];
+    const areas = await (dependencies.readMinistryAreas ??
+      (await import("../ministryAreas/ministryAreaCommands")).readMinistryAreas)();
+    const activeAreas = areas.filter(area => area.status === "active" &&
+      /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(area.ministryAreaId) &&
+      areas.filter(other => other.ministryAreaId.trim() === area.ministryAreaId).length === 1);
+    if (activeAreas.length === 0) return [];
+    if (trusted.role === "ministry_leader" &&
+        (!plan.responsibleMinistryAreaId ||
+          !activeAreas.some(area => area.ministryAreaId === plan.responsibleMinistryAreaId) ||
+          !resolveTrustedMinistryLeadershipScope(actorId, areas).includes(plan.responsibleMinistryAreaId))) return [];
+    return staff.filter(identity => trusted.role === "pastor" ||
+      (identity.staffId !== plan.ownerStaffId && identity.ministryAreaId === plan.responsibleMinistryAreaId))
+      .map(({ staffId, displayName, roleLabel }) => ({ staffId, displayName, roleLabel }));
+  }
 
   const canAssign = await canAssignOwner(plan, actor, administrativeOverrideVerified);
   return staff
@@ -524,18 +551,31 @@ export async function assignSixWeekFollowupOwner(
   const actorResult = await requireActiveActor(actorId, dependencies);
   if (actorResult.failure) return actorResult.failure;
 
-  const assignee = await (
-    dependencies.readAssignee ?? readCanonicalStaffIdentity
-  )(ownerStaffId);
-  if (!assignee || assignee.status !== "active") {
-    return commandFailure(400, "ownerStaffId must reference an active canonical staff identity");
+  const trusted = dependencies.trustedMinistryActor;
+  if (trusted !== undefined && (!trusted || trusted.active !== true ||
+      trusted.verifiedStaffId !== actorId || actorResult.actor.staffId !== actorId ||
+      trusted.role !== resolveTrustedMinistryRole({
+        status: actorResult.actor.status,
+        roleLabel: actorResult.actor.roleLabel ?? null
+      }) || (trusted.role !== "pastor" && trusted.role !== "ministry_leader"))) {
+    return commandFailure(403, "Verified ministry leadership is required");
   }
 
   const repository = repositoryFor(dependencies);
   const existing = projectSixWeekVisitorFollowup(
     await repository.listByVisitor(visitorId)
   );
-  if (!existing) return commandFailure(404, "Follow-up plan not found");
+  if (!existing || (trusted !== undefined && (existing.visitorId !== visitorId ||
+      (trusted.role === "ministry_leader" && (!existing.responsibleMinistryAreaId ||
+        !trusted.ledMinistryAreaIds.includes(existing.responsibleMinistryAreaId)))))) {
+    return commandFailure(404, "Follow-up plan not found");
+  }
+  const assignee = await (
+    dependencies.readAssignee ?? readCanonicalStaffIdentity
+  )(ownerStaffId);
+  if (!assignee || assignee.status !== "active") {
+    return commandFailure(400, "ownerStaffId must reference an active canonical staff identity");
+  }
   if (existing.status === "completed" || existing.status === "cancelled") {
     return commandFailure(409, "Follow-up plan is closed");
   }
@@ -544,7 +584,6 @@ export async function assignSixWeekFollowupOwner(
     return commandFailure(409, "Follow-up plan changed. Refresh before assigning an owner.");
   }
   const authorityEnabled = contactWriterHoldEnabled();
-  const trusted = dependencies.trustedMinistryActor;
   let responsibleMinistryAreaId: string | undefined;
   if (trusted !== undefined) {
     if (!trusted || trusted.active !== true ||

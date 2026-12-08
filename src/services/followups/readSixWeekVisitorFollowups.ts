@@ -12,18 +12,21 @@ import { contactWriterHoldEnabled } from "./permanentVisitorContactWriterHold";
 import { readLatestRegistrationConsent, registrationConsentAuthorityEnabled,
   registrationConsentGuardEnabled } from "./readLatestRegistrationConsent";
 import { isConfiguredSyntheticVisitorId } from "../visitors/isSyntheticVisitorRecord";
+import type { MinistryAuthorizationContextV1 } from "../../contracts/ministryAuthorizationPolicy.v1";
+import { evaluateMinistryAuthorization } from "../authorization/evaluateMinistryAuthorization";
 
 type PlanVisibility = "visible" | "restricted" | "unverified";
 
 async function assessPlanVisibility(
-  plan: SixWeekVisitorFollowupPlan
+  plan: SixWeekVisitorFollowupPlan,
+  readConsent = readLatestRegistrationConsent
 ): Promise<PlanVisibility> {
   if (!registrationConsentGuardEnabled() ||
       (plan.status !== "active" && plan.status !== "paused")) {
     return "visible";
   }
 
-  const consent = await readLatestRegistrationConsent(plan.visitorId);
+  const consent = await readConsent(plan.visitorId);
 
   if (consent === "declined" || consent === "pending_verification") {
     return "restricted";
@@ -87,6 +90,9 @@ type ReadRepository = Pick<
 export type SixWeekFollowupReadDependencies = {
   repository?: ReadRepository;
   getVisitor?: (visitorId: string) => Promise<FunctionVisitor | null>;
+  readRegistrationConsent?: typeof readLatestRegistrationConsent;
+  // Trusted server-side actor only. Never populate from client input.
+  trustedMinistryActor?: MinistryAuthorizationContextV1;
 };
 
 function normalizeAsOf(value?: string): string {
@@ -159,7 +165,18 @@ export async function readSixWeekVisitorFollowupQueue(
     normalizedAsOf
   ).filter(plan =>
     (plan.status === "active" || plan.status === "paused") &&
-    !isConfiguredSyntheticVisitorId(plan.visitorId)
+    !isConfiguredSyntheticVisitorId(plan.visitorId) &&
+    (dependencies.trustedMinistryActor === undefined ||
+      evaluateMinistryAuthorization({
+        actor: dependencies.trustedMinistryActor,
+        action: "six_week.view",
+        resource: {
+          visitorId: plan.visitorId,
+          responsibleMinistryAreaId: plan.responsibleMinistryAreaId ?? null,
+          ownerStaffId: plan.ownerStaffId,
+          confidentiality: "standard"
+        }
+      }).allowed)
   );
 
   // Keep verified work available without granting permission to
@@ -167,7 +184,7 @@ export async function readSixWeekVisitorFollowupQueue(
   const assessed = await Promise.all(
     plans.map(async plan => ({
       plan,
-      visibility: await assessPlanVisibility(plan)
+      visibility: await assessPlanVisibility(plan, dependencies.readRegistrationConsent)
     }))
   );
 

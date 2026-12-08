@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { getSixWeekVisitorFollowupQueue } from "../../src/functions/getSixWeekVisitorFollowupQueue";
+import { getEntraSixWeekQueueAuthorizationConfiguration } from "../../src/config/entraSixWeekQueueAuthorization";
+import { readSixWeekVisitorFollowupQueue } from "../../src/services/followups/readSixWeekVisitorFollowups";
+import type { SixWeekFollowupEvent } from "../../src/domain/followups/projectSixWeekVisitorFollowup";
 import { requireAuthenticatedMinistryActor } from "../../src/functions/_shared/authenticatedMinistryActor";
 import {
   createLocalJWKSet,
@@ -364,6 +368,132 @@ async function run(): Promise<void> {
   } finally {
     if (previousApiKey === undefined) delete process.env.HOPE_API_KEY;
     else process.env.HOPE_API_KEY = previousApiKey;
+  }
+
+  // Exercise the real guarded HTTP queue with signed synthetic Entra
+  // tokens and injected canonical records; no Azure or visitor data.
+  const settings = {
+    HOPE_API_KEY: "synthetic-ministry-api-key",
+    FEATURE_ENTRA_SIX_WEEK_QUEUE_AUTHORIZATION: "true",
+    FEATURE_PERMANENT_VISITOR_CONSENT_AUTHORITY: "true",
+    HOPE_ENTRA_TENANT_ID: TENANT,
+    HOPE_ENTRA_API_AUDIENCE: AUDIENCE,
+    AUTH_MICROSOFT_ENTRA_ID_ID: CLIENT,
+    HOPE_ENTRA_REQUIRED_SCOPES: "staff.access",
+    HOPE_ENTRA_REQUIRED_ROLES: "",
+    HOPE_ENTRA_ALLOWED_CLIENT_APP_IDS: CLIENT
+  };
+  const previous = new Map(Object.keys(settings).map(name => [name, process.env[name]]));
+  Object.assign(process.env, settings);
+  try {
+    assert.equal(getEntraSixWeekQueueAuthorizationConfiguration({}), null);
+    assert.throws(() => getEntraSixWeekQueueAuthorizationConfiguration({
+      ...settings, FEATURE_ENTRA_SIX_WEEK_QUEUE_AUTHORIZATION: "invalid"
+    }));
+    assert.throws(() => getEntraSixWeekQueueAuthorizationConfiguration({
+      ...settings, HOPE_ENTRA_REQUIRED_SCOPES: "other.scope"
+    }));
+    assert.throws(() => getEntraSixWeekQueueAuthorizationConfiguration({
+      ...settings, HOPE_ENTRA_ALLOWED_CLIENT_APP_IDS: OTHER_CLIENT
+    }));
+    const events: SixWeekFollowupEvent[] = [];
+    for (const [visitorId, ownerStaffId, areaId] of [
+      ["queue-own", "synthetic-staff-1", "led-area"],
+      ["queue-team", "another-staff", "led-area"],
+      ["queue-other", "another-staff", "other-area"],
+      ["queue-unscoped", null, null],
+      ["queue-restricted", "another-staff", "other-area"],
+      ["queue-unverified", "another-staff", "other-area"],
+      ["queue-own-restricted", "synthetic-staff-1", "led-area"]
+    ] as const) {
+      events.push({
+        visitorId, eventId: visitorId + "-start", actorId: "synthetic-system",
+        occurredAt: "2026-11-01T12:00:00.000Z", type: "six_week_followup.plan_started",
+        data: { firstVisitDate: "2026-11-01", ownerStaffId: null, contactConsent: true }
+      });
+      if (ownerStaffId && areaId) events.push({
+        visitorId, eventId: visitorId + "-owner", actorId: "synthetic-pastor",
+        occurredAt: "2026-11-01T13:00:00.000Z", type: "six_week_followup.owner_assigned",
+        data: { ownerStaffId, responsibleMinistryAreaId: areaId }
+      });
+    }
+
+    async function queueRequest(roleLabel: string, accessToken: string | null, extra = {},
+        status: CanonicalStaffIdentity["status"] = "active") {
+      const consentReads: string[] = [];
+      const visitorReads: string[] = [];
+      let planReads: number = 0;
+      const context: any = { log: { error: () => undefined } };
+      await getSixWeekVisitorFollowupQueue(context, {
+        headers: { "x-api-key": settings.HOPE_API_KEY,
+          ...(accessToken ? { authorization: `Bearer ${accessToken}` } : {}), ...extra },
+        query: { asOf: "2026-12-07", role: "pastor", staffId: "another-staff" },
+        body: { role: "pastor" }
+      }, {
+        identity: {
+          resolveSigningKey,
+          readStaffDirectory: async () => [staff({ roleLabel, status })],
+          readMinistryAreas: async () => areas
+        },
+        readQueue: (asOf, dependencies) => readSixWeekVisitorFollowupQueue(asOf, {
+          ...dependencies,
+          repository: {
+            listAll: async () => { planReads++; return events; },
+            listByVisitor: async () => []
+          },
+          readRegistrationConsent: async id => {
+            consentReads.push(id);
+            return id.endsWith("restricted") ? "declined" :
+              id.endsWith("unverified") ? "unknown" : "granted";
+          },
+          getVisitor: async id => {
+            visitorReads.push(id);
+            return { visitorId: id, name: "Synthetic visitor", email: "synthetic@example.invalid",
+              phone: "5550100", createdAt: "2026-11-01", updatedAt: "2026-11-01" };
+          }
+        })
+      });
+      return { response: context.res, consentReads, visitorReads, planReads };
+    }
+
+    const own = await queueRequest("Care Team Staff", valid);
+    assert.equal(own.response.status, 200);
+    assert.equal(own.response.body.count, 1);
+    assert.equal(own.response.body.needsOwner, 0);
+    assert.deepEqual(own.response.body.consentReview, { restrictedCount: 1, unverifiedCount: 0 });
+    assert.deepEqual(own.visitorReads, ["queue-own"]);
+    assert.deepEqual([...own.consentReads].sort(), ["queue-own", "queue-own-restricted"]);
+    const led = await queueRequest("Ministry Leader", valid);
+    assert.equal(led.response.status, 200);
+    assert.equal(led.response.body.count, 2);
+    assert.deepEqual([...led.visitorReads].sort(), ["queue-own", "queue-team"]);
+    assert.deepEqual([...led.consentReads].sort(), ["queue-own", "queue-own-restricted", "queue-team"]);
+    const all = await queueRequest("Pastor", valid);
+    assert.equal(all.response.status, 200);
+    assert.equal(all.response.body.count, 4);
+    assert.equal(all.response.body.needsOwner, 1);
+    assert.deepEqual(all.response.body.consentReview, { restrictedCount: 2, unverifiedCount: 1 });
+    for (const denied of [
+      await queueRequest("Admin", valid),
+      await queueRequest("Pastor", null),
+      await queueRequest("Pastor", valid, {}, "inactive"),
+      await queueRequest("Care Team Staff", valid, { "x-hope-staff-actor-id": "another-staff" }),
+      await queueRequest("Pastor", await token({ clientId: OTHER_CLIENT }))
+    ]) {
+      assert([401, 403].includes(denied.response.status));
+      assert.equal(denied.planReads, 0);
+      assert.equal(denied.visitorReads.length, 0);
+      assert.equal(denied.consentReads.length, 0);
+    }
+    process.env.FEATURE_ENTRA_SIX_WEEK_QUEUE_AUTHORIZATION = "false";
+    const legacy = await queueRequest("Staff", null);
+    assert.equal(legacy.response.status, 200);
+    assert.equal(legacy.response.body.count, 4);
+  } finally {
+    for (const [name, value] of previous) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
   }
 
   console.log("resolveTrustedMinistryAuthorizationContext.test.ts passed");

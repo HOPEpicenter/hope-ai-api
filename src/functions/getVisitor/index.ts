@@ -1,8 +1,14 @@
 import { getVisitorById } from "../_shared/visitorsRepository";
 import { requireApiKeyForFunction } from "../_shared/apiKey";
+import { requireAuthenticatedMinistryActor } from "../_shared/authenticatedMinistryActor";
+import { getEntraSixWeekQueueAuthorizationConfiguration } from "../../config/entraSixWeekQueueAuthorization";
+import type { ResolveTrustedMinistryAuthorizationContextDependencies } from "../../services/authorization/resolveTrustedMinistryAuthorizationContext";
+import { readScopedPerson, type PeopleScopeDependencies } from "../../services/authorization/readScopedPeople";
 
 type GetVisitorDependencies = {
   getRecord?: typeof getVisitorById;
+  identity?: ResolveTrustedMinistryAuthorizationContextDependencies;
+  scope?: PeopleScopeDependencies;
 };
 
 export async function getVisitor(
@@ -32,7 +38,20 @@ export async function getVisitor(
       return;
     }
 
-    const visitor = await (dependencies.getRecord ?? getVisitorById)(visitorId);
+    const configuration = getEntraSixWeekQueueAuthorizationConfiguration();
+    let visitor;
+    if (configuration) {
+      const verified = await requireAuthenticatedMinistryActor(req, configuration, dependencies.identity);
+      if (!verified.ok) {
+        context.res = { status: verified.status,
+          headers: { "content-type": "application/json; charset=utf-8" }, body: verified.body };
+        return;
+      }
+      visitor = await readScopedPerson(verified.actor, visitorId,
+        dependencies.getRecord ?? getVisitorById, dependencies.scope);
+    } else {
+      visitor = await (dependencies.getRecord ?? getVisitorById)(visitorId);
+    }
 
     if (!visitor) {
       context.res = {

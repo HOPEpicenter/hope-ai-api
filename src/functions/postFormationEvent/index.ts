@@ -14,6 +14,7 @@ import {
 import {
   resolveFormationMutationActorAuthorization
 } from "../../services/authorization/formationMutationActor";
+import { holdAlternateCareOwnership } from "../../services/authorization/holdAlternateCareOwnership";
 
 export type FormationEventConsentDependencies = {
   authorizeActor?: typeof resolveFormationMutationActorAuthorization;
@@ -41,6 +42,11 @@ export async function postFormationEvent(context: any, req: any, dependencies: F
     }
 
     const body = req?.body ?? {};
+    const ownershipHold = holdAlternateCareOwnership(body?.type);
+    if (ownershipHold) {
+      context.res = { ...ownershipHold, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } };
+      return;
+    }
 
     const actorAuth =
       await (dependencies.authorizeActor ?? resolveFormationMutationActorAuthorization)(

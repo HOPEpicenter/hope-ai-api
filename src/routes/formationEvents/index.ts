@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { holdAlternateCareOwnership } from "../../services/authorization/holdAlternateCareOwnership";
 import { requireApiKey } from "../../shared/auth/requireApiKey";
 import { FormationEventRepository } from "../../storage/formationEventRepository";
 import { recordFormationEvent } from "../../domain/formation/recordFormationEvent";
@@ -56,6 +57,8 @@ function toHttpStatus(err: any, fallback = 400): number {
 // Now uses the domain recorder so we ALWAYS update FormationProfile snapshot.
 formationEventsRouter.post("/formation/events", async (req, res) => {
   const body = req.body || {};
+  const ownershipHold = holdAlternateCareOwnership(body.type);
+  if (ownershipHold) return res.status(ownershipHold.status).set("cache-control", "no-store").json(ownershipHold.body);
 
   // Backward-compatible + strict-for-v1:
   // - legacy clients can keep sending { id, visitorId, type, occurredAt, metadata }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import path from "node:path";
+import { postFormationEvent } from "../../src/functions/postFormationEvent";
+import { postEngagementEvent } from "../../src/functions/postEngagementEvent";
 import {
   isStaffMutationFormationEventType,
   requireActiveFormationMutationActor,
@@ -314,88 +314,41 @@ async function run(): Promise<void> {
     "non-staff events must not require Staff header lookup"
   );
 
-  const engagementSource =
-    fs.readFileSync(
-      path.resolve(
-        process.cwd(),
-        "src/functions/postEngagementEvent/index.ts"
-      ),
-      "utf8"
-    );
-
-  const engagementAuthIndex =
-    engagementSource.indexOf(
-      "await resolveFormationMutationActorAuthorization"
-    );
-
-  const engagementAppendIndex =
-    engagementSource.indexOf(
-      "await service.appendEvent(evt)"
-    );
-
-  assert.ok(
-    engagementAuthIndex >= 0,
-    "engagement trusted actor authorization should exist"
-  );
-
-  assert.ok(
-    engagementAppendIndex >= 0,
-    "engagement persistence call should exist"
-  );
-
-  assert.ok(
-    engagementAuthIndex < engagementAppendIndex,
-    "engagement trusted actor authorization must occur before persistence"
-  );
-
-  const formationSource =
-    fs.readFileSync(
-      path.resolve(
-        process.cwd(),
-        "src/functions/postFormationEvent/index.ts"
-      ),
-      "utf8"
-    );
-
-  const formationAuthIndex =
-    formationSource.indexOf(
-      "await resolveFormationMutationActorAuthorization"
-    );
-
-  const formationEnsureIndex =
-    formationSource.indexOf(
-      "await ensureFormationTables()"
-    );
-
-  const formationRecordIndex =
-    formationSource.indexOf(
-      "await recordFormationEventV1(body)"
-    );
-
-  assert.ok(
-    formationAuthIndex >= 0,
-    "formation trusted actor authorization should exist"
-  );
-
-  assert.ok(
-    formationEnsureIndex >= 0,
-    "formation table initialization call should exist"
-  );
-
-  assert.ok(
-    formationRecordIndex >= 0,
-    "formation persistence call should exist"
-  );
-
-  assert.ok(
-    formationAuthIndex < formationEnsureIndex,
-    "formation trusted actor authorization must occur before storage initialization"
-  );
-
-  assert.ok(
-    formationAuthIndex < formationRecordIndex,
-    "formation trusted actor authorization must occur before persistence"
-  );
+  const previousKey = process.env.HOPE_API_KEY;
+  const previousGate = process.env.FEATURE_ENTRA_SIX_WEEK_QUEUE_AUTHORIZATION;
+  process.env.HOPE_API_KEY = "synthetic-actor-key";
+  process.env.FEATURE_ENTRA_SIX_WEEK_QUEUE_AUTHORIZATION = "false";
+  try {
+    const request = {
+      headers: { "x-api-key": "synthetic-actor-key", "x-hope-staff-actor-id": "active-staff" },
+      body: { v: 1, eventId: "evt-" + "a".repeat(32),
+        visitorId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        type: "FOLLOWUP_UNASSIGNED", occurredAt: new Date().toISOString(),
+        source: { system: "synthetic", actorId: "active-staff" }, data: {} }
+    };
+    const calls: string[] = [];
+    const authorizeActor = async () => {
+      calls.push("authorize");
+      return { ok: false as const, status: 403 as const, body: { ok: false } };
+    };
+    const recordFormation = async () => { throw new Error("formation write must not run"); };
+    const context = () => ({ res: undefined as any, log: { warn() {}, error() {} } });
+    const formation = context();
+    await postFormationEvent(formation, request, {
+      authorizeActor, recordFormation, ensureTables: async () => { throw new Error("table access must not run"); }
+    });
+    assert.equal(formation.res.status, 403);
+    const engagement = context();
+    await postEngagementEvent(engagement, request, {
+      authorizeActor, recordFormation, appendEngagement: async () => { throw new Error("engagement write must not run"); }
+    });
+    assert.equal(engagement.res.status, 403);
+    assert.deepEqual(calls, ["authorize", "authorize"]);
+  } finally {
+    if (previousKey === undefined) delete process.env.HOPE_API_KEY; else process.env.HOPE_API_KEY = previousKey;
+    if (previousGate === undefined) delete process.env.FEATURE_ENTRA_SIX_WEEK_QUEUE_AUTHORIZATION;
+    else process.env.FEATURE_ENTRA_SIX_WEEK_QUEUE_AUTHORIZATION = previousGate;
+  }
 
   console.log(
     "formationMutationActor.test.ts passed"

@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { getSixWeekVisitorFollowup } from "../../src/functions/getSixWeekVisitorFollowup";
+import { postSixWeekVisitorFollowupOwner } from "../../src/functions/postSixWeekVisitorFollowupOwner";
+import { readSixWeekVisitorFollowup } from "../../src/services/followups/readSixWeekVisitorFollowups";
+import { readSixWeekOwnerOptions } from "../../src/services/followups/sixWeekVisitorFollowupCommands";
 import { getSixWeekVisitorFollowupQueue } from "../../src/functions/getSixWeekVisitorFollowupQueue";
 import { getEntraSixWeekQueueAuthorizationConfiguration } from "../../src/config/entraSixWeekQueueAuthorization";
 import { readSixWeekVisitorFollowupQueue } from "../../src/services/followups/readSixWeekVisitorFollowups";
@@ -485,6 +489,104 @@ async function run(): Promise<void> {
       assert.equal(denied.visitorReads.length, 0);
       assert.equal(denied.consentReads.length, 0);
     }
+    async function detail(roleLabel: string, visitorId: string, accessToken: string | null) {
+      const context: any = { log: { error: () => undefined } };
+      let consentReads = 0;
+      let planReads = 0;
+      let optionReads = 0;
+      await getSixWeekVisitorFollowup(context, {
+        headers: { "x-api-key": settings.HOPE_API_KEY,
+          ...(accessToken ? { authorization: `Bearer ${accessToken}` } : {}) },
+        params: { visitorId }, query: { includeOwnerOptions: "true", role: "pastor" }
+      }, {
+        identity: { resolveSigningKey,
+          readStaffDirectory: async () => [staff({ roleLabel })],
+          readMinistryAreas: async () => areas },
+        resolveAdmin: async () => { throw new Error("Legacy admin resolver must not run"); },
+        readPlan: (id, asOf, dependencies) => readSixWeekVisitorFollowup(id, asOf, {
+          ...dependencies,
+          repository: {
+            listAll: async () => events,
+            listByVisitor: async id => { planReads++; return events.filter(event => event.visitorId === id); }
+          },
+          readRegistrationConsent: async () => { consentReads++; return "granted"; }
+        }),
+        readOwnerOptions: (plan, actorId, override, dependencies) => {
+          optionReads++;
+          assert.equal(override, undefined);
+          return readSixWeekOwnerOptions(plan, actorId, override, {
+            ...dependencies, readRegistrationConsent: async () => "granted",
+            readMinistryAreas: async () => areas,
+            readStaffDirectory: async () => [
+              staff({ roleLabel }),
+              staff({ staffId: "team-staff", ministryAreaId: "led-area" }),
+              staff({ staffId: "other-staff", ministryAreaId: "other-area" })
+            ]
+          });
+        }
+      });
+      return { response: context.res, consentReads, planReads, optionReads };
+    }
+    const ownDetail = await detail("Care Team Staff", "queue-own", valid);
+    assert.equal(ownDetail.response.status, 200);
+    assert.deepEqual(ownDetail.response.body.ownerOptions, []);
+    assert.equal(ownDetail.optionReads, 0);
+    for (const denied of [
+      await detail("Care Team Staff", "queue-other", valid),
+      await detail("Ministry Leader", "queue-other", valid),
+      await detail("Ministry Leader", "queue-unscoped", valid)
+    ]) {
+      assert.equal(denied.response.status, 404);
+      assert.equal(denied.consentReads, 0);
+      assert.equal(denied.optionReads, 0);
+    }
+    const ledDetail = await detail("Ministry Leader", "queue-own", valid);
+    assert.equal(ledDetail.response.status, 200);
+    assert.deepEqual(ledDetail.response.body.ownerOptions.map((x: { staffId: string }) => x.staffId), ["team-staff"]);
+    const pastorDetail = await detail("Pastor", "queue-unscoped", valid);
+    assert.equal(pastorDetail.response.status, 200);
+    assert.equal(pastorDetail.response.body.ownerOptions.length, 3);
+    const noTokenDetail = await detail("Pastor", "queue-own", null);
+    assert.equal(noTokenDetail.response.status, 401);
+    assert.equal(noTokenDetail.planReads, 0);
+
+    async function assignRequest(roleLabel: string, accessToken: string | null) {
+      const context: any = { log: { error: () => undefined } };
+      let commandCalls = 0;
+      await postSixWeekVisitorFollowupOwner(context, {
+        headers: { "x-api-key": settings.HOPE_API_KEY,
+          ...(accessToken ? { authorization: `Bearer ${accessToken}` } : {}),
+          "x-admin-api-key": "synthetic-admin" },
+        params: { visitorId: "queue-own" },
+        body: { actorId: "forged", role: "pastor", administrativeOverrideVerified: true,
+          ownerStaffId: "team-staff", responsibleMinistryAreaId: "led-area",
+          expectedLastEventId: "queue-own-owner" }
+      }, {
+        identity: { resolveSigningKey,
+          readStaffDirectory: async () => [staff({ roleLabel })], readMinistryAreas: async () => areas },
+        resolveActor: async () => { throw new Error("Legacy actor resolver must not run"); },
+        assignOwner: async (input, dependencies) => {
+          commandCalls++;
+          assert.equal(input.actorId, "synthetic-staff-1");
+          assert.equal(input.administrativeOverrideVerified, undefined);
+          assert.equal(input.responsibleMinistryAreaId, "led-area");
+          assert.equal(input.expectedLastEventId, "queue-own-owner");
+          assert.equal(dependencies?.trustedMinistryActor?.verifiedStaffId, "synthetic-staff-1");
+          return { accepted: false, status: 409, error: "synthetic conflict" };
+        }
+      });
+      return { response: context.res, commandCalls };
+    }
+    for (const denied of [await assignRequest("Care Team Staff", valid),
+      await assignRequest("Admin", valid), await assignRequest("Pastor", null)]) {
+      assert([401, 403].includes(denied.response.status));
+      assert.equal(denied.commandCalls, 0);
+    }
+    for (const allowed of [await assignRequest("Pastor", valid), await assignRequest("Ministry Leader", valid)]) {
+      assert.equal(allowed.response.status, 409);
+      assert.equal(allowed.commandCalls, 1);
+    }
+
     process.env.FEATURE_ENTRA_SIX_WEEK_QUEUE_AUTHORIZATION = "false";
     const legacy = await queueRequest("Staff", null);
     assert.equal(legacy.response.status, 200);

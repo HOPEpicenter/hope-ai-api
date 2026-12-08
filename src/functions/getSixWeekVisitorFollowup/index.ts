@@ -1,4 +1,7 @@
 import { requireApiKeyForFunction } from "../_shared/apiKey";
+import { requireAuthenticatedMinistryActor } from "../_shared/authenticatedMinistryActor";
+import { getEntraSixWeekQueueAuthorizationConfiguration } from "../../config/entraSixWeekQueueAuthorization";
+import type { ResolveTrustedMinistryAuthorizationContextDependencies } from "../../services/authorization/resolveTrustedMinistryAuthorizationContext";
 import { resolveSixWeekAdministrativeOverride } from "../_shared/adminStaffActor";
 import { resolveSixWeekActorAuthorization } from "../_shared/sixWeekStaffActor";
 import { readSixWeekOwnerOptions } from "../../services/followups/sixWeekVisitorFollowupCommands";
@@ -21,6 +24,7 @@ export async function getSixWeekVisitorFollowup(
     readPlan?: typeof readSixWeekVisitorFollowup;
     resolveActor?: typeof resolveSixWeekActorAuthorization;
     readOwnerOptions?: typeof readSixWeekOwnerOptions;
+    identity?: ResolveTrustedMinistryAuthorizationContextDependencies;
   } = {}
 ): Promise<void> {
   const requestId = getRequestId(req);
@@ -45,6 +49,48 @@ export async function getSixWeekVisitorFollowup(
         headers: { "content-type": "application/json; charset=utf-8" },
         body: { ok: false, requestId, error: "visitorId is required" }
       };
+      return;
+    }
+
+    const configuration = getEntraSixWeekQueueAuthorizationConfiguration();
+    if (configuration) {
+      const verified = await requireAuthenticatedMinistryActor(req, configuration, dependencies.identity);
+      if (!verified.ok) {
+        context.res = { status: verified.status,
+          headers: { "content-type": "application/json; charset=utf-8" },
+          body: verified.body };
+        return;
+      }
+      const plan = await (dependencies.readPlan ?? readSixWeekVisitorFollowup)(
+        visitorId, req?.query?.asOf, { trustedMinistryActor: verified.actor }
+      );
+      if (!plan) {
+        context.res = { status: 404,
+          headers: { "content-type": "application/json; charset=utf-8" },
+          body: { ok: false, requestId, error: "Follow-up plan not found" } };
+        return;
+      }
+      let ownerOptions: Awaited<ReturnType<typeof readSixWeekOwnerOptions>> | undefined;
+      if (req?.query?.includeOwnerOptions === "true") {
+        ownerOptions = [];
+        if (verified.actor.role === "pastor" || verified.actor.role === "ministry_leader") {
+          try {
+            ownerOptions = await (dependencies.readOwnerOptions ?? readSixWeekOwnerOptions)(
+              plan, verified.actor.verifiedStaffId, undefined,
+              { trustedMinistryActor: verified.actor }
+            );
+          } catch {
+            ownerOptions = [];
+          }
+        }
+      }
+      context.res = { status: 200,
+        headers: { "content-type": "application/json; charset=utf-8" },
+        body: {
+          ok: true, requestId, plan,
+          ...(ownerOptions !== undefined ? { ownerOptions } : {}),
+          ...(getFeatureFlags().sixWeekScriptGuidance ? { guidance: getSixWeekScriptGuidance() } : {})
+        } };
       return;
     }
 

@@ -1,3 +1,7 @@
+import { authorizeCareMutation, type CareReadIdentityDependencies } from "../_shared/authorizeCareRead";
+import { resolveTrustedMinistryRole } from "../../services/authorization/resolveTrustedMinistryRole";
+import { readCanonicalStaffDirectory } from "../../services/staff/readCanonicalStaffDirectory";
+import { mayExposeCommittedCareAssignment } from "../_shared/formation";
 import {
   requireCurrentRegistrationContactPermission,
   type RegistrationConsentReader
@@ -35,7 +39,10 @@ function toCareProfileInput(profile: FunctionFormationProfileEntity) {
   };
 }
 
-export type CareAssignConsentDependencies = {
+export type CareAssignConsentDependencies = CareReadIdentityDependencies & {
+  protectedRepository?: Pick<ReturnType<typeof createPermanentVisitorConsentRepository>, "read" | "appendStaffCareAssignment">;
+  synchronizeAssignment?: typeof recordCommittedStaffCareAssignment;
+  verifyAssignment?: typeof mayExposeCommittedCareAssignment;
   requireActor?: typeof requireCareOwnerActor;
   requireAssignee?: typeof requireCareOwnerAssignee;
   getVisitor?: typeof getVisitorById;
@@ -64,6 +71,11 @@ export async function postCareCandidateAssign(
       return;
     }
 
+    const authority = await authorizeCareMutation(req, dependencies);
+    if (!authority.ok) {
+      context.res = { status: authority.status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" }, body: authority.body };
+      return;
+    }
     const visitorId = String(req?.params?.visitorId ?? "").trim();
     const assignedTo = String(req?.body?.assignedTo ?? "").trim();
     const eventId = String(req?.body?.eventId ?? "").trim() || randomUUID();
@@ -86,38 +98,59 @@ export async function postCareCandidateAssign(
       return;
     }
 
-    const actorAuthorization =
-      await (dependencies.requireActor ?? requireCareOwnerActor)(req);
-
-    if (!actorAuthorization.ok) {
-      context.res = {
-        status: actorAuthorization.status,
-        headers: { "content-type": "application/json; charset=utf-8" },
-        body: {
-          ...actorAuthorization.body,
-          authRejectedBy: "postCareCandidateAssign"
-        }
-      };
-      return;
-    }
-
-    const assigneeAuthorization =
-      await (dependencies.requireAssignee ?? requireCareOwnerAssignee)(assignedTo);
-
-    if (!assigneeAuthorization.ok) {
-      context.res = {
-        status: assigneeAuthorization.status,
-        headers: { "content-type": "application/json; charset=utf-8" },
-        body: assigneeAuthorization.body
-      };
-      return;
-    }
-
-    const actorId = actorAuthorization.actor.staffId;
-
     const protectedAssignmentEnabled =
       contactWriterHoldEnabled() &&
       process.env.FEATURE_PERMANENT_VISITOR_CARE_ASSIGNMENT === "true";
+    let actorId: string;
+    if (authority.actor) {
+      if (!protectedAssignmentEnabled) {
+        context.res = { status: 503, headers: { "cache-control": "no-store" },
+          body: { ok: false, error: "Protected Care assignment unavailable" } };
+        return;
+      }
+      const directory = await (dependencies.identity?.readStaffDirectory ?? readCanonicalStaffDirectory)();
+      const actors = directory.filter(item => item.staffId === authority.actor?.verifiedStaffId);
+      const targets = directory.filter(item => item.staffId === assignedTo);
+      if (actors.length !== 1 || resolveTrustedMinistryRole(actors[0]) !== "pastor") {
+        context.res = { status: 403, headers: { "cache-control": "no-store" }, body: { ok: false, error: "Unauthorized" } };
+        return;
+      }
+      const targetRole = targets.length === 1 ? resolveTrustedMinistryRole(targets[0]) : null;
+      if (!targetRole || !["pastor", "ministry_leader", "staff"].includes(targetRole)) {
+        context.res = { status: 400, headers: { "cache-control": "no-store" }, body: { ok: false, error: "Invalid Care assignee" } };
+        return;
+      }
+      actorId = authority.actor.verifiedStaffId;
+    } else {
+      const actorAuthorization =
+        await (dependencies.requireActor ?? requireCareOwnerActor)(req);
+
+      if (!actorAuthorization.ok) {
+        context.res = {
+          status: actorAuthorization.status,
+          headers: { "content-type": "application/json; charset=utf-8" },
+          body: {
+            ...actorAuthorization.body,
+            authRejectedBy: "postCareCandidateAssign"
+          }
+        };
+        return;
+      }
+
+      const assigneeAuthorization =
+        await (dependencies.requireAssignee ?? requireCareOwnerAssignee)(assignedTo);
+
+      if (!assigneeAuthorization.ok) {
+        context.res = {
+          status: assigneeAuthorization.status,
+          headers: { "content-type": "application/json; charset=utf-8" },
+          body: assigneeAuthorization.body
+        };
+        return;
+      }
+
+      actorId = actorAuthorization.actor.staffId;
+    }
 
     // Legacy event IDs existed before protected assignments.
     // The consent revision distinguishes a protected command.
@@ -195,7 +228,7 @@ export async function postCareCandidateAssign(
         dependencies.getVisitor ?? getVisitorById
       )(visitorId);
 
-      if (!visitor) {
+      if (!visitor || (authority.actor && visitor.visitorId !== visitorId)) {
         reply(404, {
           ok: false,
           error: "Visitor not found"
@@ -203,7 +236,7 @@ export async function postCareCandidateAssign(
         return;
       }
 
-      const repository = createPermanentVisitorConsentRepository(
+      const repository = dependencies.protectedRepository ?? createPermanentVisitorConsentRepository(
         getTableClient("VisitorFollowupEvents"), true
       );
 
@@ -253,9 +286,17 @@ export async function postCareCandidateAssign(
 
       try {
         const synchronized =
-          await recordCommittedStaffCareAssignment(
+          await (dependencies.synchronizeAssignment ?? recordCommittedStaffCareAssignment)(
             visitorId, suppliedId
           );
+
+        if (authority.actor &&
+            (synchronized.profile.visitorId !== visitorId ||
+             synchronized.profile.assignedTo !== assignedTo ||
+             !(await (dependencies.verifyAssignment ?? mayExposeCommittedCareAssignment)(synchronized.profile)))) {
+          reply(409, { ok: false, error: "Care assignment requires reconciliation", operationId: suppliedId });
+          return;
+        }
 
         // Historical recovery is not evidence of current
         // permission. Recheck before exposing actionable care.

@@ -18,3 +18,14 @@ export async function authorizeCareRead(req: any, deps: CareReadIdentityDependen
   }
   return { ok: true, actor: verified.actor };
 }
+
+/** Care has no canonical responsible ministry area yet. Do not infer
+ * reassignment authority from the actor's affiliation or personal queue. */
+export async function authorizeCareMutation(req: any, deps: CareReadIdentityDependencies = {}) {
+  const verified = await authorizeCareRead(req, deps);
+  if (!verified.ok) return verified;
+  if (verified.actor && verified.actor.role !== "pastor") {
+    return { ok: false as const, status: 403, body: { ok: false, error: "Unauthorized" } };
+  }
+  return verified;
+}

@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { postCareCandidateAssign } from "../../src/functions/postCareCandidateAssign";
+import { postCareCandidateUnassign } from "../../src/functions/postCareCandidateUnassign";
+import { postCareCandidateAssignBulk } from "../../src/functions/postCareCandidateAssignBulk";
+import { postCareCandidateUnassignBulk } from "../../src/functions/postCareCandidateUnassignBulk";
 import { getCareCandidates } from "../../src/functions/getCareCandidates";
 import { getCareCandidate } from "../../src/functions/getCareCandidate";
 import { getCareSummary } from "../../src/functions/getCareSummary";
@@ -1103,6 +1107,121 @@ async function run(): Promise<void> {
     const pastorCare = await authorizeCareRead({ headers: { "x-api-key": settings.HOPE_API_KEY,
       authorization: `Bearer ${valid}` } }, { identity: { resolveSigningKey, readStaffDirectory: async () => [staff({ roleLabel: "Pastor" })] } });
     assert(pastorCare.ok && pastorCare.actor?.role === "pastor");
+
+    const oldCare = process.env.FEATURE_PERMANENT_VISITOR_CARE_ASSIGNMENT;
+    const oldCutover = process.env.HOPE_PERMANENT_VISITOR_CONSENT_CUTOVER;
+    process.env.FEATURE_PERMANENT_VISITOR_CARE_ASSIGNMENT = "true";
+    process.env.HOPE_PERMANENT_VISITOR_CONSENT_CUTOVER = careStamp;
+    try {
+      const operationId = "11111111-1111-4111-8111-111111111111";
+      async function careMutation(kind: "assign" | "unassign" | "bulkAssign" | "bulkUnassign",
+          roleLabel: string, accessToken: string | null, options: {
+            spoof?: boolean; disabled?: boolean; stale?: boolean; inactiveTarget?: boolean;
+            invalidOperation?: boolean; duplicate?: boolean; mismatch?: boolean
+          } = {}) {
+        const calls = { legacy: 0, visitor: 0, reads: 0, writes: 0, sync: 0, verify: 0, removals: 0, bulk: 0 };
+        const actorId = "synthetic-staff-1", assignedTo = "target-staff", visitorId = "care-own";
+        const identity = { resolveSigningKey, readStaffDirectory: async () => [
+          staff({ roleLabel }), staff({ staffId: assignedTo, roleLabel: "Staff", status: options.inactiveTarget ? "inactive" : "active",
+            entraTenantId: null, entraObjectId: null })
+        ], readMinistryAreas: async () => areas };
+        const req: any = { params: { visitorId }, body: { assignedTo, visitorIds: [visitorId],
+          eventId: options.invalidOperation ? "invalid" : operationId, expectedConsentRevision: 1,
+          actorId: "spoofed-body", role: "pastor" },
+          headers: { "x-api-key": settings.HOPE_API_KEY,
+            ...(accessToken ? { authorization: `Bearer ${accessToken}` } : {}),
+            ...(options.spoof ? { "x-hope-staff-actor-id": "another-staff" } : {}) } };
+        const context: any = { log: { warn: () => undefined, error: () => undefined } };
+        const legacy = async () => { calls.legacy++; throw new Error("Legacy fallback"); };
+        const getVisitor = async (id: string) => { calls.visitor++; return { visitorId: id, name: "Sample Person", createdAt: careStamp, updatedAt: careStamp }; };
+        if (kind === "assign") {
+          await postCareCandidateAssign(context, req, {
+            identity, requireActor: legacy, requireAssignee: legacy, getVisitor,
+            protectedRepository: {
+              read: async () => { calls.reads++; return { status: "ready", state: {
+                version: 1, revision: options.stale ? 2 : 1, effective: "granted", pending: null, evidenceId: "synthetic-evidence"
+              } }; },
+              appendStaffCareAssignment: async (id, command) => {
+                calls.writes++;
+                assert.equal(id, visitorId);
+                assert.deepEqual(command, { operationId, actorId, assigneeId: assignedTo, expectedRevision: 1 });
+                return { status: "committed", assignment: { visitorId, operationId, actorId,
+                  assigneeId: assignedTo, expectedRevision: 1, occurredAt: careStamp, consentOperationId: "synthetic-consent" } };
+              }
+            },
+            synchronizeAssignment: async (id, op) => {
+              calls.sync++; assert.equal(id, visitorId); assert.equal(op, operationId);
+              return { accepted: true, id: op, visitorId, type: "FOLLOWUP_ASSIGNED", occurredAt: careStamp, rowKey: op,
+                profile: { partitionKey: "VISITOR", rowKey: visitorId, visitorId,
+                  assignedTo: options.mismatch ? "another-staff" : assignedTo, lastFollowupAssignedAt: careStamp } };
+            },
+            verifyAssignment: async () => { calls.verify++; return true; }
+          });
+        } else if (kind === "unassign") {
+          await postCareCandidateUnassign(context, req, { identity, getVisitor,
+            ensureTables: async () => undefined,
+            recordEvent: async envelope => {
+              calls.removals++;
+              const event = envelope as { visitorId: string; type: string; eventId: string; source: { actorId: string } };
+              assert.equal(event.visitorId, visitorId);
+              assert.equal(event.type, "FOLLOWUP_UNASSIGNED");
+              assert.equal(event.eventId, operationId);
+              assert.equal(event.source.actorId, actorId);
+              return { accepted: !options.duplicate, id: operationId, visitorId, type: event.type,
+                occurredAt: careStamp, rowKey: operationId, profile: { partitionKey: "VISITOR",
+                  rowKey: visitorId, visitorId, assignedTo: options.mismatch ? "another-staff" : null } };
+            }
+          });
+        } else {
+          const bulk = () => { calls.bulk++; throw new Error("Legacy bulk writer"); };
+          if (kind === "bulkAssign") await postCareCandidateAssignBulk(context, req, { identity, requireActor: legacy,
+            requireAssignee: legacy, getVisitor, getTable: bulk });
+          else await postCareCandidateUnassignBulk(context, req, { identity, requireActor: legacy, getVisitor, getTable: bulk });
+        }
+        return { response: context.res, calls };
+      }
+      const assigned = await careMutation("assign", "Pastor", valid);
+      assert.equal(assigned.response.status, 200);
+      assert.equal(assigned.calls.writes, 1);
+      assert.equal(assigned.calls.sync, 1);
+      assert.equal(assigned.calls.verify, 1);
+      assert.equal(assigned.calls.legacy, 0);
+      for (const [options, status] of [[{ stale: true }, 409], [{ inactiveTarget: true }, 400], [{ invalidOperation: true }, 400]] as const) {
+        const denied = await careMutation("assign", "Pastor", valid, options);
+        assert.equal(denied.response.status, status);
+        assert.equal(denied.calls.writes, 0);
+      }
+      const mismatch = await careMutation("assign", "Pastor", valid, { mismatch: true });
+      assert.equal(mismatch.response.status, 409);
+      assert.equal(mismatch.calls.writes, 1);
+      for (const kind of ["assign", "unassign", "bulkAssign", "bulkUnassign"] as const) {
+        for (const denied of [await careMutation(kind, "Pastor", null), await careMutation(kind, "Pastor", valid, { spoof: true }),
+          await careMutation(kind, "Ministry Leader", valid), await careMutation(kind, "Staff", valid),
+          await careMutation(kind, "Admin", valid)]) {
+          assert([401, 403].includes(denied.response.status));
+          assert.equal(Object.values(denied.calls).reduce((sum, count) => sum + count, 0), 0);
+        }
+      }
+      const removed = await careMutation("unassign", "Pastor", valid);
+      assert.equal(removed.response.status, 200);
+      assert.equal(removed.calls.removals, 1);
+      assert.equal((await careMutation("unassign", "Pastor", valid, { duplicate: true })).response.status, 409);
+      assert.equal((await careMutation("unassign", "Pastor", valid, { invalidOperation: true })).response.status, 400);
+      for (const kind of ["bulkAssign", "bulkUnassign"] as const) {
+        const held = await careMutation(kind, "Pastor", valid);
+        assert.equal(held.response.status, 503);
+        assert.equal(Object.values(held.calls).reduce((sum, count) => sum + count, 0), 0);
+      }
+      process.env.FEATURE_PERMANENT_VISITOR_CARE_ASSIGNMENT = "false";
+      const unavailable = await careMutation("assign", "Pastor", valid);
+      assert.equal(unavailable.response.status, 503);
+      assert.equal(unavailable.calls.writes, 0);
+    } finally {
+      if (oldCare === undefined) delete process.env.FEATURE_PERMANENT_VISITOR_CARE_ASSIGNMENT;
+      else process.env.FEATURE_PERMANENT_VISITOR_CARE_ASSIGNMENT = oldCare;
+      if (oldCutover === undefined) delete process.env.HOPE_PERMANENT_VISITOR_CONSENT_CUTOVER;
+      else process.env.HOPE_PERMANENT_VISITOR_CONSENT_CUTOVER = oldCutover;
+    }
 
     process.env.FEATURE_ENTRA_SIX_WEEK_QUEUE_AUTHORIZATION = "false";
     assert.deepEqual(await authorizeCareRead({}), { ok: true, actor: null });

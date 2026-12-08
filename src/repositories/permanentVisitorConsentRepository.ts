@@ -755,7 +755,9 @@ export function createPermanentVisitorConsentRepository(
         if (event.type !== "six_week_followup.owner_assigned" ||
             !validId(event.data.ownerStaffId) ||
             !validId(expectedLastEventId) ||
-            Object.keys(event.data).length !== 1) {
+            !(exact(event.data, ["ownerStaffId"]) ||
+              (exact(event.data, ["ownerStaffId", "responsibleMinistryAreaId"]) &&
+                validId(event.data.responsibleMinistryAreaId)))) {
           return "unavailable";
         }
       } else {
@@ -839,7 +841,10 @@ export function createPermanentVisitorConsentRepository(
         }
       } else if (mode === "owner_assignment") {
         if (plan.lastEventId !== expectedLastEventId ||
-            plan.ownerStaffId === event.data.ownerStaffId ||
+            (plan.ownerStaffId === event.data.ownerStaffId &&
+              (!event.data.responsibleMinistryAreaId ||
+                event.data.responsibleMinistryAreaId === plan.responsibleMinistryAreaId)) ||
+            (plan.responsibleMinistryAreaId && !event.data.responsibleMinistryAreaId) ||
             event.occurredAt <= plan.lastEventAt) {
           return "conflict";
         }

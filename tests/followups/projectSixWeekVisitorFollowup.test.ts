@@ -147,4 +147,25 @@ const withoutConsent = projectSixWeekVisitorFollowup([
 
 assert.equal(withoutConsent, null);
 
+assert.equal(first.responsibleMinistryAreaId, null);
+const scopedEvents = baseEvents.map(event =>
+  event.type === "six_week_followup.owner_assigned"
+    ? { ...event, data: { ...event.data, responsibleMinistryAreaId: "area-1" } }
+    : event
+);
+const scoped = projectSixWeekVisitorFollowup(scopedEvents);
+assert.equal(scoped?.responsibleMinistryAreaId, "area-1");
+assert.deepEqual(scoped?.tasks.map(task => task.completedBy), first.tasks.map(task => task.completedBy));
+for (const invalid of ["", " area-1", "area-1 ", "area/1"]) {
+  const invalidEvents = scopedEvents.map(event =>
+    event.type === "six_week_followup.owner_assigned"
+      ? { ...event, data: { ...event.data, responsibleMinistryAreaId: invalid } }
+      : event
+  );
+  assert.equal(projectSixWeekVisitorFollowup(invalidEvents)?.responsibleMinistryAreaId, null);
+}
+assert.equal(projectSixWeekVisitorFollowup([...scopedEvents, {
+  ...baseEvents[1], eventId: "evt-owner-later", occurredAt: "2026-08-22T12:00:00.000Z",
+  data: { ownerStaffId: "other-staff" }
+}])?.responsibleMinistryAreaId, null);
 console.log("projectSixWeekVisitorFollowup.test.ts passed");

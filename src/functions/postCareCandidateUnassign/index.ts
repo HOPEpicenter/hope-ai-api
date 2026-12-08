@@ -1,3 +1,4 @@
+import { authorizeCareMutation, type CareReadIdentityDependencies } from "../_shared/authorizeCareRead";
 import { randomUUID } from "node:crypto";
 import { requireApiKeyForFunction } from "../_shared/apiKey";
 import {
@@ -28,7 +29,12 @@ function toCareProfileInput(profile: FunctionFormationProfileEntity) {
 
 export async function postCareCandidateUnassign(
   context: any,
-  req: any
+  req: any,
+  dependencies: CareReadIdentityDependencies & {
+    getVisitor?: typeof getVisitorById;
+    ensureTables?: typeof ensureFormationTables;
+    recordEvent?: typeof recordFormationEventV1;
+  } = {}
 ): Promise<void> {
   const requestId = getRequestId(req);
 
@@ -47,6 +53,11 @@ export async function postCareCandidateUnassign(
       return;
     }
 
+    const authority = await authorizeCareMutation(req, dependencies);
+    if (!authority.ok) {
+      context.res = { status: authority.status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" }, body: authority.body };
+      return;
+    }
     const visitorId = String(req?.params?.visitorId ?? "").trim();
     const eventId = String(req?.body?.eventId ?? "").trim() || randomUUID();
 
@@ -60,26 +71,30 @@ export async function postCareCandidateUnassign(
     }
 
 
-    const actorAuthorization =
-      await requireCareOwnerActor(req);
-
-    if (!actorAuthorization.ok) {
-      context.res = {
-        status: actorAuthorization.status,
-        headers: { "content-type": "application/json; charset=utf-8" },
-        body: {
-          ...actorAuthorization.body,
-          authRejectedBy: "postCareCandidateUnassign"
-        }
-      };
-      return;
+    let actorId: string;
+    if (authority.actor) {
+      const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+      if (typeof req?.body?.eventId !== "string" || !uuid.test(req.body.eventId)) {
+        context.res = { status: 400, headers: { "cache-control": "no-store" }, body: { ok: false, error: "Invalid Care operation ID" } };
+        return;
+      }
+      actorId = authority.actor.verifiedStaffId;
+    } else {
+      const actorAuthorization = await requireCareOwnerActor(req);
+      if (!actorAuthorization.ok) {
+        context.res = {
+          status: actorAuthorization.status,
+          headers: { "content-type": "application/json; charset=utf-8" },
+          body: { ...actorAuthorization.body, authRejectedBy: "postCareCandidateUnassign" }
+        };
+        return;
+      }
+      actorId = actorAuthorization.actor.staffId;
     }
 
-    const actorId = actorAuthorization.actor.staffId;
+    const visitor = await (dependencies.getVisitor ?? getVisitorById)(visitorId);
 
-    const visitor = await getVisitorById(visitorId);
-
-    if (!visitor) {
+    if (!visitor || (authority.actor && visitor.visitorId !== visitorId)) {
       context.res = {
         status: 404,
         headers: { "content-type": "application/json; charset=utf-8" },
@@ -88,9 +103,9 @@ export async function postCareCandidateUnassign(
       return;
     }
 
-    await ensureFormationTables();
+    await (dependencies.ensureTables ?? ensureFormationTables)();
 
-    const eventResult = await recordFormationEventV1({
+    const eventResult = await (dependencies.recordEvent ?? recordFormationEventV1)({
       v: 1,
       eventId,
       visitorId,
@@ -103,6 +118,15 @@ export async function postCareCandidateUnassign(
       data: {}
     });
 
+    // Restrictive removal does not initiate contact. Do not report a
+    // legacy duplicate or unresolved projection as a successful removal.
+    if (authority.actor && (!eventResult.accepted ||
+        eventResult.visitorId !== visitorId || eventResult.profile.visitorId !== visitorId ||
+        eventResult.profile.assignedTo != null)) {
+      context.res = { status: 409, headers: { "cache-control": "no-store" },
+        body: { ok: false, error: "Care removal requires reconciliation" } };
+      return;
+    }
     const result = readCareCandidateByVisitorId({
       visitorId,
       profiles: [toCareProfileInput(eventResult.profile)]

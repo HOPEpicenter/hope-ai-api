@@ -1,3 +1,4 @@
+import { authorizeCareMutation, type CareReadIdentityDependencies } from "../_shared/authorizeCareRead";
 import { requireApiKeyForFunction } from "../_shared/apiKey";
 import { requireCareOwnerActor } from "../_shared/careOwnerStaffActor";
 import {
@@ -16,7 +17,7 @@ import {
   logFunctionError
 } from "../../shared/observability/functionObservability";
 
-export type CareBulkUnassignDependencies = {
+export type CareBulkUnassignDependencies = CareReadIdentityDependencies & {
   requireApiKey?: typeof requireApiKeyForFunction;
   requireActor?: typeof requireCareOwnerActor;
   getTable?: typeof getFormationProfilesTableClient;
@@ -48,6 +49,19 @@ export async function postCareCandidateUnassignBulk(
           authRejectedBy: "postCareCandidateUnassignBulk"
         }
       };
+      return;
+    }
+
+    const authority = await authorizeCareMutation(req, dependencies);
+    if (!authority.ok) {
+      context.res = { status: authority.status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" }, body: authority.body };
+      return;
+    }
+    if (authority.actor) {
+      // The legacy bulk path writes profiles directly, not canonical receipts.
+      // Do not allow any role to bypass the protected individual workflow.
+      context.res = { status: 503, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
+        body: { ok: false, error: "Protected bulk Care workflow unavailable" } };
       return;
     }
 

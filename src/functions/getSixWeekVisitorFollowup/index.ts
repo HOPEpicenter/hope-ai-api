@@ -7,6 +7,7 @@ import { resolveSixWeekActorAuthorization } from "../_shared/sixWeekStaffActor";
 import { readSixWeekOwnerOptions } from "../../services/followups/sixWeekVisitorFollowupCommands";
 import { getFeatureFlags } from "../../config/featureFlags";
 import { getSixWeekScriptGuidance } from "../../domain/followups/sixWeekScriptGuidance";
+import { readPastoralMinistryAreas } from "../../services/ministryAreas/readPastoralMinistryAreas";
 import {
   readSixWeekVisitorFollowup
 } from "../../services/followups/readSixWeekVisitorFollowups";
@@ -24,6 +25,7 @@ export async function getSixWeekVisitorFollowup(
     readPlan?: typeof readSixWeekVisitorFollowup;
     resolveActor?: typeof resolveSixWeekActorAuthorization;
     readOwnerOptions?: typeof readSixWeekOwnerOptions;
+    readPastoralAreas?: typeof readPastoralMinistryAreas;
     identity?: ResolveTrustedMinistryAuthorizationContextDependencies;
   } = {}
 ): Promise<void> {
@@ -71,6 +73,10 @@ export async function getSixWeekVisitorFollowup(
         return;
       }
       let ownerOptions: Awaited<ReturnType<typeof readSixWeekOwnerOptions>> | undefined;
+      let areaOptions: Awaited<ReturnType<typeof readPastoralMinistryAreas>> | undefined;
+      const requiresMinistryArea = verified.actor.role === "pastor" &&
+        (plan.status === "active" || plan.status === "paused") &&
+        !plan.responsibleMinistryAreaId;
       if (req?.query?.includeOwnerOptions === "true") {
         ownerOptions = [];
         if (verified.actor.role === "pastor" || verified.actor.role === "ministry_leader") {
@@ -79,8 +85,17 @@ export async function getSixWeekVisitorFollowup(
               plan, verified.actor.verifiedStaffId, undefined,
               { trustedMinistryActor: verified.actor }
             );
-          } catch {
+          } catch (error) {
             ownerOptions = [];
+            logFunctionError(context, "getSixWeekVisitorFollowup.ownerOptions", error, { requestId, visitorId });
+          }
+        }
+        if (requiresMinistryArea && ownerOptions.length > 0) {
+          try {
+            areaOptions = await (dependencies.readPastoralAreas ?? readPastoralMinistryAreas)();
+          } catch (error) {
+            areaOptions = [];
+            logFunctionError(context, "getSixWeekVisitorFollowup.areaOptions", error, { requestId, visitorId });
           }
         }
       }
@@ -88,6 +103,12 @@ export async function getSixWeekVisitorFollowup(
         headers: { "content-type": "application/json; charset=utf-8" },
         body: {
           ok: true, requestId, plan,
+          ...(verified.actor.role === "pastor" ? {
+            pastoralOversight: true,
+            pastoralOversightOnly: plan.ownerStaffId !== verified.actor.verifiedStaffId
+          } : {}),
+          ...(requiresMinistryArea ? { requiresMinistryArea: true } : {}),
+          ...(areaOptions !== undefined ? { areaOptions } : {}),
           ...(ownerOptions !== undefined ? { ownerOptions } : {}),
           ...(getFeatureFlags().sixWeekScriptGuidance ? { guidance: getSixWeekScriptGuidance() } : {})
         } };

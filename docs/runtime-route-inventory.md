@@ -49,6 +49,7 @@ grant access or bypass consent checks.
 | POST | `/api/formation/events` | Append Formation event | `HOPE_API_KEY`; staff mutations also require matching active canonical `x-hope-staff-actor-id` / `source.actorId` |
 | GET | `/api/formation/timeline` | Formation timeline | `HOPE_API_KEY` |
 | GET | `/api/formation/profiles` | Formation profiles list | `HOPE_API_KEY` |
+| GET | `/api/ministry-areas?view=pastoral` | Active Ministry Area names and active Staff counts for pastoral oversight and unscoped Six-Week assignment | `HOPE_API_KEY` and verified active Pastor under trusted ministry enforcement; unavailable when that gate is off |
 | GET | `/api/ministry-areas/{ministryAreaId}/staff` | Administrator-only canonical Staff roster for one Ministry Area | `HOPE_ADMIN_API_KEY` + active configured canonical administrator |
 | GET | `/api/ministry-areas/{ministryAreaId}/overview` | Administrator-only, read-only descriptive view derived from canonical Ministry Area and Staff projections; not an authorization source | `HOPE_ADMIN_API_KEY` + active configured canonical administrator |
 | GET | `/api/ministry-areas/{ministryAreaId}/readiness` | Administrator-only read-only operational signal derived from canonical area-owned Staff, care, and six-week queue reads; membership and leadership do not grant authorization | `HOPE_ADMIN_API_KEY` + active configured canonical administrator |
@@ -86,6 +87,16 @@ access token. Self-lookup returns only the Staff ID, display name, role and
 status. A pending result supports the separately authorized invitation
 activation flow; it does not grant ministry access. Administrative lookup
 also requires the administrator API key.
+
+With trusted ministry enforcement, an authorized Pastor's successful Six-Week
+plan read includes `pastoralOversight` and `pastoralOversightOnly`; the latter
+identifies plans the Pastor does not personally own. When an open plan has no
+responsible area, `requiresMinistryArea` is true. Requested owner options may
+include `areaOptions`, containing only active area IDs, names and active Staff
+counts. Empty or unavailable options do not authorize an assignment. The owner
+command independently checks the selected area, consent and plan revision.
+The existing administrative Ministry Area directory and detailed views remain
+administrator-only; the pastoral view does not grant their privileges.
 
 ## Ops Tooling
 

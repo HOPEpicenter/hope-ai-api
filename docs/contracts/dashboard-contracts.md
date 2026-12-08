@@ -51,6 +51,15 @@ Care-scope distinction:
 
 ## Canonical Backend Truth Surfaces
 
+### People Directory scoped access
+
+When trusted staff enforcement is enabled, Staff and Ministry Leaders receive
+basic identity only for people visible through an eligible six-week plan or a
+current verified, nonterminal Care assignment. Both sources are combined
+without duplicates; Care-only visibility does not grant registration-history,
+contact, Person360, or mutation access. Pastoral and gate-off behavior is
+unchanged. Unavailable scope evidence fails closed.
+
 ### GET /api/dashboard/followups
 
 Purpose:

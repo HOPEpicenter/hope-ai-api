@@ -3,7 +3,7 @@ import { requireApiKeyForFunction } from "../_shared/apiKey";
 import { requireAuthenticatedMinistryActor } from "../_shared/authenticatedMinistryActor";
 import { getEntraSixWeekQueueAuthorizationConfiguration } from "../../config/entraSixWeekQueueAuthorization";
 import type { ResolveTrustedMinistryAuthorizationContextDependencies } from "../../services/authorization/resolveTrustedMinistryAuthorizationContext";
-import { readScopedPerson, type PeopleScopeDependencies } from "../../services/authorization/readScopedPeople";
+import { readScopedDirectoryPerson, type PeopleScopeDependencies } from "../../services/authorization/readScopedPeople";
 
 type GetVisitorDependencies = {
   getRecord?: typeof getVisitorById;
@@ -47,7 +47,7 @@ export async function getVisitor(
           headers: { "content-type": "application/json; charset=utf-8" }, body: verified.body };
         return;
       }
-      visitor = await readScopedPerson(verified.actor, visitorId,
+      visitor = await readScopedDirectoryPerson(verified.actor, visitorId,
         dependencies.getRecord ?? getVisitorById, dependencies.scope);
     } else {
       visitor = await (dependencies.getRecord ?? getVisitorById)(visitorId);

@@ -32,7 +32,7 @@ async function verifiedInput(actor: MinistryAuthorizationContextV1,
   if (!usable(actor) || typeof id !== "string" || !id || id.trim() !== id ||
       profile.partitionKey !== "VISITOR" || profile.rowKey !== id ||
       profile.assignedTo !== actor.verifiedStaffId || isConfiguredSyntheticVisitorId(id) ||
-      (profile.lastFollowupOutcomeAt && isTerminalFollowupOutcome(profile.lastFollowupOutcome))) return null;
+      isTerminalFollowupOutcome(profile.lastFollowupOutcome)) return null;
   const at = profile.lastFollowupAssignedAt;
   if (typeof at !== "string" || !Number.isFinite(Date.parse(at)) ||
       new Date(at).toISOString() !== at) return null;

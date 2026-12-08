@@ -798,30 +798,61 @@ async function run(): Promise<void> {
     assert.equal(historical.response.status, 202);
     assert.equal(historical.writes, 1);
 
+    const directoryCareStamp = "2026-11-01T12:00:00.000Z";
+    const directoryCareProfiles: FunctionFormationProfileEntity[] = [
+      ["directory-care-only", "synthetic-staff-1"], ["queue-own", "synthetic-staff-1"],
+      ["directory-other", "another-staff"], ["directory-unverified", "synthetic-staff-1"],
+      ["directory-terminal", "synthetic-staff-1"], ["directory-missing", "synthetic-staff-1"],
+      ["directory-synthetic", "synthetic-staff-1"], ["directory-invalid", "synthetic-staff-1"],
+      ["directory-ambiguous", "synthetic-staff-1"], ["directory-malformed", "synthetic-staff-1"]
+    ].map(([id, owner]) => ({
+      partitionKey: "VISITOR" as const, rowKey: id === "directory-malformed" ? "wrong-row" : id, visitorId: id, assignedTo: owner,
+      lastFollowupAssignedAt: id === "directory-invalid" ? "invalid" : directoryCareStamp,
+      ...(id === "directory-terminal" ? { lastFollowupOutcome: "closed" } : {})
+    }));
     async function people(roleLabel: string, accessToken: string | null,
-        visitorId: string | null, express = false, limit = "1") {
+        visitorId: string | null, express = false, limit = "1", options: {
+          duplicate?: boolean; failure?: boolean; inactive?: boolean; spoof?: boolean
+        } = {}) {
       const reads: string[] = [];
       let listReads = 0;
       let scopeReads = 0;
-      const identity = { resolveSigningKey, readStaffDirectory: async () => [staff({ roleLabel })],
+      const identity = { resolveSigningKey, readStaffDirectory: async () => [staff({
+        roleLabel, status: options.inactive ? "inactive" : "active"
+      })],
         readMinistryAreas: async () => areas };
       const scope = { repository: {
         listAll: async () => { scopeReads++; return events; },
         listByVisitor: async (id: string) => { scopeReads++; return events.filter(event => event.visitorId === id); }
+      }, care: {
+        listPage: async () => {
+          if (options.failure) throw new Error("Synthetic Care authority unavailable");
+          return { items: options.duplicate ? [...directoryCareProfiles, directoryCareProfiles[0]] : directoryCareProfiles, cursor: null };
+        },
+        readProfile: async (id: string) => {
+          if (options.failure) throw new Error("Synthetic Care authority unavailable");
+          return directoryCareProfiles.find(profile => profile.visitorId === id) ?? null;
+        },
+        verifyAssignment: async (profile: FunctionFormationProfileEntity) =>
+          !["directory-unverified", "directory-ambiguous"].includes(profile.visitorId)
       } };
       const getRecord = async (id: string) => {
         reads.push(id);
-        return { visitorId: id, name: "Synthetic person", email: "private@example.invalid",
+        if (id === "directory-missing") return null;
+        return { visitorId: id, name: id === "directory-synthetic" ? "Dummy Visitor" : "Synthetic person", email: "private@example.invalid",
           phone: "5550100", address1: "Synthetic address", birthday: "2000-01-01",
           createdAt: "2026-11-01", updatedAt: "2026-11-01" };
       };
       const listRecords = async () => {
         listReads++;
-        return { count: 100, items: [{ ...(await getRecord("queue-other")), isConfiguredSynthetic: false }] };
+        const visitor = await getRecord("queue-other");
+        assert(visitor);
+        return { count: 100, items: [{ ...visitor, isConfiguredSynthetic: false }] };
       };
       const request: any = {
         headers: { "x-api-key": settings.HOPE_API_KEY,
-          ...(accessToken ? { authorization: `Bearer ${accessToken}` } : {}) },
+          ...(accessToken ? { authorization: `Bearer ${accessToken}` } : {}),
+          ...(options.spoof ? { "x-hope-staff-actor-id": "another-staff" } : {}) },
         params: { id: visitorId, visitorId },
         query: { limit, role: "pastor", staffId: "another-staff", assignedVisitorIds: "queue-other" }
       };
@@ -842,14 +873,14 @@ async function run(): Promise<void> {
     for (const express of [false, true]) {
       const ownPeople = await people("Care Team Staff", valid, null, express);
       assert.equal(ownPeople.response.status, 200);
-      assert.equal(ownPeople.response.body.count, 2);
+      assert.equal(ownPeople.response.body.count, 3);
       assert.equal(ownPeople.response.body.items.length, 1);
-      assert.deepEqual([...ownPeople.reads].sort(), ["queue-own", "queue-own-restricted"]);
+      assert.deepEqual([...ownPeople.reads].sort(), ["directory-care-only", "directory-missing", "directory-synthetic", "queue-own", "queue-own-restricted"]);
       assert.equal(ownPeople.listReads, 0);
       assert.equal(ownPeople.response.body.items[0].email, undefined);
       const teamPeople = await people("Ministry Leader", valid, null, express);
-      assert.equal(teamPeople.response.body.count, 3);
-      assert.deepEqual([...teamPeople.reads].sort(), ["queue-own", "queue-own-restricted", "queue-team"]);
+      assert.equal(teamPeople.response.body.count, 4);
+      assert.deepEqual([...teamPeople.reads].sort(), ["directory-care-only", "directory-missing", "directory-synthetic", "queue-own", "queue-own-restricted", "queue-team"]);
       const pastorPeople = await people("Pastor", valid, null, express);
       assert.equal(pastorPeople.response.body.count, 100);
       assert.equal(pastorPeople.scopeReads, 0);
@@ -858,6 +889,34 @@ async function run(): Promise<void> {
       const basic = express ? ownPerson.response.body : ownPerson.response.body.visitor;
       assert.equal(basic.visitorId, "queue-own");
       for (const field of ["email", "phone", "address1", "birthday"]) assert.equal(basic[field], undefined);
+      for (const role of ["Care Team Staff", "Ministry Leader"]) {
+        const directory = await people(role, valid, null, express, "20");
+        const ids = directory.response.body.items.map((item: { visitorId: string }) => item.visitorId);
+        assert.equal(ids.filter((id: string) => id === "queue-own").length, 1);
+        assert(ids.includes("directory-care-only"));
+        assert(ids.includes("queue-own"));
+        assert.equal(directory.response.body.count, ids.length);
+        assert.deepEqual(ids, [...ids].sort());
+        const careOnly = await people(role, valid, "directory-care-only", express);
+        assert.equal(careOnly.response.status, 200);
+        const identity = express ? careOnly.response.body : careOnly.response.body.visitor;
+        assert.equal(identity.visitorId, "directory-care-only");
+        for (const field of ["email", "phone", "address1", "birthday"]) assert.equal(identity[field], undefined);
+        for (const id of ["directory-other", "directory-unverified", "directory-terminal",
+          "directory-missing", "directory-synthetic", "directory-invalid", "directory-ambiguous",
+          "directory-malformed"]) {
+          assert.equal((await people(role, valid, id, express)).response.status, 404, id);
+          assert(!ids.includes(id));
+        }
+      }
+      for (const options of [{ duplicate: true }, { failure: true }]) {
+        const failed = await people("Staff", valid, null, express, "20", options);
+        assert.equal(failed.response.status, 500);
+        assert.equal(failed.listReads, 0);
+      }
+      const failure = await people("Staff", valid, "directory-care-only", express, "1", { failure: true });
+      assert.equal(failure.response.status, 500);
+      assert.equal(failure.listReads, 0);
       for (const denied of [
         await people("Care Team Staff", valid, "queue-other", express),
         await people("Ministry Leader", valid, "queue-unscoped", express),
@@ -868,7 +927,9 @@ async function run(): Promise<void> {
       }
       for (const denied of [
         await people("Pastor", null, null, express),
-        await people("Admin", valid, "queue-own", express)
+        await people("Admin", valid, "queue-own", express),
+        await people("Staff", valid, "directory-care-only", express, "1", { inactive: true }),
+        await people("Staff", valid, "directory-care-only", express, "1", { spoof: true })
       ]) {
         assert([401, 403].includes(denied.response.status));
         assert.equal(denied.reads.length, 0);
@@ -1011,6 +1072,7 @@ async function run(): Promise<void> {
       }
       for (const denied of [
         await registration("Staff", valid, "queue-other"),
+        await registration("Staff", valid, "directory-care-only"),
         await registration("Ministry Leader", valid, "queue-unscoped"),
         await registration("Ministry Leader", valid, "queue-other"),
         await registration("Pastor", valid, "missing-profile")
@@ -1229,6 +1291,18 @@ async function run(): Promise<void> {
     const legacy = await queueRequest("Staff", null);
     assert.equal(legacy.response.status, 200);
     assert.equal(legacy.response.body.count, 4);
+    for (const express of [false, true]) {
+      const legacyList = await people("Staff", null, null, express);
+      assert.equal(legacyList.response.status, 200);
+      assert.equal(legacyList.response.body.count, 100);
+      assert.equal(legacyList.listReads, 1);
+      assert.equal(legacyList.scopeReads, 0);
+      const legacyDetail = await people("Staff", null, "directory-other", express);
+      assert.equal(legacyDetail.response.status, 200);
+      const visitor = express ? legacyDetail.response.body : legacyDetail.response.body.visitor;
+      assert.equal(visitor.email, "private@example.invalid");
+      assert.equal(legacyDetail.scopeReads, 0);
+    }
   } finally {
     for (const [name, value] of previous) {
       if (value === undefined) delete process.env[name];

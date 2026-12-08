@@ -78,17 +78,16 @@ export async function requireAuthenticatedAdminStaffActorForFunction(
     return denied(401);
   }
 
-  const claimedActorHeader = readUnambiguousHeader(
-    request,
-    "x-hope-admin-actor-id"
+  const claims = ["x-hope-admin-actor-id", "x-hope-staff-actor-id"].map(
+    name => readUnambiguousHeader(request, name)
   );
-  if (
-    claimedActorHeader.present &&
-    (!claimedActorHeader.valid ||
-      (claimedActorHeader.valid && !claimedActorHeader.value.trim()))
-  ) {
+  if (claims.some(claim => claim.present && (!claim.valid || !claim.value))) {
     return denied(403);
   }
+  const claimedIds = claims.flatMap(claim =>
+    claim.present && claim.valid ? [claim.value] : []
+  );
+  if (claimedIds.some(id => id !== claimedIds[0])) return denied(403);
 
   const verificationConfiguration =
     configuration.verificationConfiguration;
@@ -108,9 +107,7 @@ export async function requireAuthenticatedAdminStaffActorForFunction(
       verificationConfiguration,
       "system.admin",
       authorizationConfiguration,
-      claimedActorHeader?.present
-        ? claimedActorHeader.value.trim()
-        : undefined,
+      claimedIds[0],
       {
         readStaffDirectory: dependencies.readStaffDirectory,
         readCanonicalStaffIdentity:

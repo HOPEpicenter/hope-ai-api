@@ -9,6 +9,7 @@ import {
 } from "./sixWeekVisitorFollowupCommands";
 import { SixWeekFollowupEventsRepository } from "../../repositories/sixWeekFollowupEventsRepository";
 import { isSixWeekCareOutcome } from "./syncSixWeekTaskToCare";
+import { getEntraSixWeekQueueAuthorizationConfiguration } from "../../config/entraSixWeekQueueAuthorization";
 
 type ResolutionType =
   | "NEXT_STEP_SELECTED"
@@ -83,6 +84,13 @@ export async function applyActivityIntelligenceResolution(
       created: false,
       reason: "explicit_override"
     };
+  }
+
+  // This legacy synchronization does not carry verified ministry identity
+  // or an atomic plan revision for all of its writes. Keep it disabled
+  // under the coordinated authorization gate; use the explicit staff workflow.
+  if (getEntraSixWeekQueueAuthorizationConfiguration()) {
+    return { synced: false, created: false, reason: "invalid_resolution" };
   }
 
   const repository = repositoryFor(dependencies.repository);

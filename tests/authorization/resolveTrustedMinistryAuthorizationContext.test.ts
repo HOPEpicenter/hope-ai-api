@@ -252,7 +252,7 @@ async function run(): Promise<void> {
   const previousApiKey = process.env.HOPE_API_KEY;
   process.env.HOPE_API_KEY = "synthetic-ministry-api-key";
   try {
-    let reads = 0;
+    let reads: number = 0;
     const dependencies = {
       resolveSigningKey,
       readStaffDirectory: async () => {
@@ -296,7 +296,7 @@ async function run(): Promise<void> {
       { headers: { ...headers, "x-hope-staff-actor-id": "synthetic-staff-1",
           "X-HOPE-STAFF-ACTOR-ID": "synthetic-staff-1" } }
     ]) {
-      const before = reads;
+      const before: number = reads;
       const result = await requireAuthenticatedMinistryActor(
         request, configuration(), dependencies
       );
@@ -318,7 +318,7 @@ async function run(): Promise<void> {
     );
     assert.deepEqual(adminHeaders, accepted, "Admin headers never grant ministry authority");
     const wrongToken = await token({ clientId: OTHER_CLIENT });
-    const before = reads;
+    const before: number = reads;
     assert.equal((await requireAuthenticatedMinistryActor(
       { headers: { ...headers, authorization: `Bearer ${wrongToken}` } },
       configuration(), dependencies

@@ -1,3 +1,5 @@
+import { authorizeCareRead, type CareReadIdentityDependencies } from "../_shared/authorizeCareRead";
+import { readScopedCareList, type ScopedCareDependencies } from "../../services/care/readScopedCare";
 import { requireApiKeyForFunction } from "../_shared/apiKey";
 import {
   ensureTable,
@@ -34,7 +36,7 @@ function parseCursor(val: unknown): string | undefined {
 }
 
 
-export async function getCareCandidates(context: any, req: any): Promise<void> {
+export async function getCareCandidates(context: any, req: any, dependencies: CareReadIdentityDependencies & { scope?: ScopedCareDependencies } = {}): Promise<void> {
   const auth = requireApiKeyForFunction(req);
 
   if (!auth.ok) {
@@ -57,6 +59,29 @@ export async function getCareCandidates(context: any, req: any): Promise<void> {
     const escalationLevel = parseFilter(req?.query?.escalationLevel);
     const assignmentState = parseFilter(req?.query?.assignmentState);
     const assignmentBucket = parseFilter(req?.query?.assignmentBucket);
+
+    const authority = await authorizeCareRead(req, dependencies);
+    if (!authority.ok) {
+      context.res = { status: authority.status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" }, body: authority.body };
+      return;
+    }
+    if (authority.actor && authority.actor.role !== "pastor") {
+      const projected = await readScopedCareList(authority.actor, {
+        carePriority, careAgeBucket, escalationLevel, assignmentState, assignmentBucket
+      }, dependencies.scope);
+      const previousIndex = requestedCursor ? projected.items.findIndex(item => item.visitorId === requestedCursor) : -1;
+      if (requestedCursor && previousIndex < 0) {
+        context.res = { status: 400, headers: { "cache-control": "no-store" }, body: { ok: false, error: "Invalid cursor" } };
+        return;
+      }
+      const start = previousIndex + 1;
+      const items = projected.items.slice(start, start + limit);
+      const nextCursor = start + items.length < projected.items.length ? items[items.length - 1].visitorId : null;
+      context.res = { status: 200, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
+        body: { ok: true, requestId, count: items.length, limit, cursor: nextCursor, nextCursor,
+          items, summary: projected.summary, projectionIntegrity: { orphanProfilesExcluded: 0 } } };
+      return;
+    }
 
     const table = getFormationProfilesTableClient();
     await ensureTable(table);

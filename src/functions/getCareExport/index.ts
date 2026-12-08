@@ -1,3 +1,4 @@
+import { authorizeCompositePersonRead, type CompositePersonReadDependencies } from "../_shared/authorizeCompositePersonRead";
 import { requireApiKeyForFunction } from "../_shared/apiKey";
 import {
   ensureTable,
@@ -38,7 +39,8 @@ async function listAllFormationProfiles(
 
 export async function getCareExport(
   context: any,
-  req: any
+  req: any,
+  dependencies: CompositePersonReadDependencies = {}
 ): Promise<void> {
   const auth = requireApiKeyForFunction(req);
 
@@ -54,6 +56,11 @@ export async function getCareExport(
   const requestId = getRequestId(req);
 
   try {
+    const authority = await authorizeCompositePersonRead(req, dependencies);
+    if (!authority.ok) {
+      context.res = { status: authority.status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" }, body: authority.body };
+      return;
+    }
     const table = getFormationProfilesTableClient();
     await ensureTable(table);
 

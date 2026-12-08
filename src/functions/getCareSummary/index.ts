@@ -1,3 +1,5 @@
+import { authorizeCareRead, type CareReadIdentityDependencies } from "../_shared/authorizeCareRead";
+import { readScopedCareList, type ScopedCareDependencies } from "../../services/care/readScopedCare";
 import { requireApiKeyForFunction } from "../_shared/apiKey";
 import {
   ensureTable,
@@ -38,7 +40,8 @@ async function listAllFormationProfiles(
 
 export async function getCareSummary(
   context: any,
-  req: any
+  req: any,
+  dependencies: CareReadIdentityDependencies & { scope?: ScopedCareDependencies } = {}
 ): Promise<void> {
   const auth = requireApiKeyForFunction(req);
 
@@ -54,6 +57,24 @@ export async function getCareSummary(
   const requestId = getRequestId(req);
 
   try {
+    const authority = await authorizeCareRead(req, dependencies);
+    if (!authority.ok) {
+      context.res = { status: authority.status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" }, body: authority.body };
+      return;
+    }
+    if (authority.actor && authority.actor.role !== "pastor") {
+      const projected = await readScopedCareList(authority.actor, {
+        carePriority: String(req?.query?.priority ?? "").trim() || null,
+        careAgeBucket: String(req?.query?.ageBucket ?? "").trim() || null,
+        escalationLevel: String(req?.query?.escalationLevel ?? "").trim() || null,
+        assignmentState: String(req?.query?.assignmentState ?? "").trim() || null,
+        assignmentBucket: String(req?.query?.assignmentBucket ?? "").trim() || null
+      }, dependencies.scope);
+      context.res = { status: 200, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
+        body: { ok: true, requestId, summary: projected.summary, projectionIntegrity: { orphanProfilesExcluded: 0 } } };
+      return;
+    }
+
     const table = getFormationProfilesTableClient();
     await ensureTable(table);
 

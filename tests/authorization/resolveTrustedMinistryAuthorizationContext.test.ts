@@ -1035,7 +1035,7 @@ async function run(): Promise<void> {
       ["care-other", "another-staff"], ["care-unverified", "synthetic-staff-1"],
       ["care-terminal", "synthetic-staff-1"], ["care-synthetic", "synthetic-staff-1"]
     ].map(([id, owner]) => ({
-      partitionKey: "VISITOR", rowKey: id, visitorId: id, assignedTo: owner,
+      partitionKey: "VISITOR" as const, rowKey: id, visitorId: id, assignedTo: owner,
       lastFollowupAssignedAt: careStamp, lastFollowupOutcomeNotes: "Synthetic private notes",
       ...(id === "care-terminal" ? { lastFollowupOutcome: "closed", lastFollowupOutcomeAt: careStamp } : {})
     }));
@@ -1052,7 +1052,7 @@ async function run(): Promise<void> {
         },
         readVisitor: async (visitorId: string) => {
           calls.visitors.push(visitorId);
-          return { visitorId, name: visitorId === "care-synthetic" ? "Test User" : "Sample Person",
+          return { visitorId, name: visitorId === "care-synthetic" ? "Dummy Visitor Care" : "Sample Person",
             email: visitorId === "care-synthetic" ? "test@example.com" : "sample@example.org",
             createdAt: careStamp, updatedAt: careStamp };
         }

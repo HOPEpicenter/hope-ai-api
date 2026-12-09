@@ -22,8 +22,10 @@ test("trusted ministry reads and next-step writes use isolated storage", async (
   const followups = createIsolatedVisitorTestTable("VisitorFollowupEvents");
   const staffTable = createIsolatedVisitorTestTable("StaffEvents");
   const profiles = createIsolatedVisitorTestTable(process.env.FORMATION_PROFILES_TABLE || "devFormationProfiles");
+  const visitorId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
   const env = {
     HOPE_API_KEY: "synthetic-workflow-key",
+    HOPE_SYNTHETIC_VISITOR_IDS: visitorId,
     FEATURE_ENTRA_SIX_WEEK_QUEUE_AUTHORIZATION: "true",
     FEATURE_PERMANENT_VISITOR_CONSENT_AUTHORITY: "false",
     FEATURE_PERMANENT_VISITOR_CONSENT_GUARD: "false",
@@ -39,7 +41,6 @@ test("trusted ministry reads and next-step writes use isolated storage", async (
   Object.assign(process.env, env);
   const tenant = env.HOPE_ENTRA_TENANT_ID;
   const object = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
-  const visitorId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
   const actorId = "synthetic-workflow-pastor";
   const { privateKey, publicKey } = await generateKeyPair("RS256");
   const jwk = await exportJWK(publicKey);

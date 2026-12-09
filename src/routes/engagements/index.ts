@@ -20,8 +20,8 @@ const timelineService = new EngagementsService(new EngagementEventsRepository())
 
 engagementsRouter.use(requireApiKey);
 
-const engagementRepo = new EngagementRepository();
-const engagementSummaryRepo = new EngagementSummaryRepository();
+let engagementRepo: EngagementRepository | undefined;
+let engagementSummaryRepo: EngagementSummaryRepository | undefined;
 
 // POST /api/engagements
 // body: { visitorId, type, channel?, notes?, note?, occurredAt?, id? }
@@ -50,7 +50,7 @@ engagementsRouter.post("/engagements", async (req, res) => {
     const occurredAtFinal =
       occurredAt ? new Date(occurredAt).toISOString() : new Date().toISOString();
 
-    const created = await engagementRepo.create({
+    const created = await (engagementRepo ??= new EngagementRepository()).create({
       id,
       visitorId,
       type,
@@ -74,7 +74,7 @@ engagementsRouter.get("/visitors/:id/engagements", async (req, res) => {
     const cursor = (req.query.cursor as any) ?? undefined;
 
     const limit = Math.max(1, Math.min(parseInt(limitRaw, 10) || 50, 200));
-    const items = await engagementRepo.listByVisitor(visitorId, limit, cursor);
+    const items = await (engagementRepo ??= new EngagementRepository()).listByVisitor(visitorId, limit, cursor);
 
     const nextCursor =
       items.length > 0 && items.length >= limit
@@ -120,7 +120,7 @@ engagementsRouter.get("/visitors/:id/engagements/v1", async (req, res) => {
 engagementsRouter.get("/visitors/:id/engagements/summary", async (req, res) => {
   try {
     const visitorId = req.params.id;
-    const summary = await engagementSummaryRepo.get(visitorId);
+    const summary = await (engagementSummaryRepo ??= new EngagementSummaryRepository()).get(visitorId);
     return res.status(200).json({ ok: true, visitorId, summary: summary ?? null });
   } catch (e: any) {
     console.error("[engagements] GET /visitors/:id/engagements/summary failed", e);

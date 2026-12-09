@@ -3,6 +3,7 @@ import {
 } from "../domain/followups/projectSixWeekVisitorFollowup";
 
 import { assertContactWriterNotHeld, contactWriterHoldEnabled } from "../services/followups/permanentVisitorContactWriterHold";
+import { getFeatureFlags } from "../config/featureFlags";
 import type { TableClient } from "@azure/data-tables";
 import type {
   SixWeekFollowupEvent,
@@ -19,6 +20,7 @@ type SixWeekFollowupEventEntity = {
   occurredAt: string;
   actorId: string;
   dataJson: string;
+  careSyncStatus?: string;
 };
 
 const TABLE_NAME = "VisitorFollowupEvents";
@@ -57,7 +59,13 @@ export function toSixWeekFollowupEventEntity(
     type: event.type,
     occurredAt: event.occurredAt,
     actorId: event.actorId,
-    dataJson: JSON.stringify(event.data)
+    dataJson: JSON.stringify(event.data),
+    ...(getFeatureFlags().sixWeekCareRecoveryStatus &&
+        event.type === "six_week_followup.task_completed" &&
+        event.data.contactMethod !== undefined &&
+        event.data.contactMethod !== "none"
+      ? { careSyncStatus: "pending" }
+      : {})
   };
 }
 
@@ -72,6 +80,17 @@ export function fromEntity(
     actorId: entity.actorId,
     data: JSON.parse(entity.dataJson || "{}")
   };
+}
+
+function assertSameTaskEvidence(
+  row: SixWeekFollowupEventEntity,
+  event: SixWeekFollowupEvent
+): void {
+  if (row.eventId !== event.eventId || row.visitorId !== event.visitorId ||
+      row.type !== event.type || row.occurredAt !== event.occurredAt ||
+      row.actorId !== event.actorId || row.dataJson !== JSON.stringify(event.data)) {
+    throw new Error("Care synchronization task evidence is inconsistent");
+  }
 }
 
 function isConflict(error: any): boolean {
@@ -157,6 +176,62 @@ export class SixWeekFollowupEventsRepository {
     return createPermanentVisitorConsentRepository(
       table, true
     ).appendStaffTaskOutcome(event, expectedLastEventId, expectedConsentRevision);
+  }
+
+  /**
+   * Evidence only: review_required never grants permission to recreate Care.
+   * Older task rows without a receipt are reported for review.
+   */
+  async inspectCareSyncEvidence(
+    event: SixWeekFollowupEvent
+  ): Promise<"complete" | "review_required" | "not_required"> {
+    const receipt = await this.readCareSyncReceipt(event);
+    if (receipt === "pending" || receipt === "missing") return "review_required";
+    return receipt;
+  }
+
+  async readCareSyncReceipt(
+    event: SixWeekFollowupEvent
+  ): Promise<"complete" | "pending" | "missing" | "not_required"> {
+    if (event.type !== "six_week_followup.task_completed" ||
+        event.data.contactMethod === "none") return "not_required";
+    const table = await this.tableFor();
+    const row = await table.getEntity<SixWeekFollowupEventEntity>(
+      event.visitorId, rowKeyFor(event)
+    );
+    assertSameTaskEvidence(row, event);
+    if (row.careSyncStatus === "complete") return "complete";
+    if (row.careSyncStatus === "pending") return "pending";
+    if (row.careSyncStatus === undefined) return "missing";
+    throw new Error("Care synchronization evidence is invalid");
+  }
+
+  async completeCareSyncEvidence(
+    event: SixWeekFollowupEvent
+  ): Promise<"complete" | "not_recorded" | "not_required"> {
+    if (event.type !== "six_week_followup.task_completed" ||
+        event.data.contactMethod === "none") return "not_required";
+    const table = await this.tableFor();
+    const row = await table.getEntity<SixWeekFollowupEventEntity>(
+      event.visitorId, rowKeyFor(event)
+    );
+    assertSameTaskEvidence(row, event);
+    if (row.careSyncStatus === undefined) return "not_recorded";
+    if (row.careSyncStatus === "complete") return "complete";
+    if (row.careSyncStatus !== "pending" || !row.etag || row.etag === "*") {
+      throw new Error("Care synchronization evidence is invalid");
+    }
+    try {
+      await table.updateEntity({
+        partitionKey: event.visitorId,
+        rowKey: rowKeyFor(event),
+        careSyncStatus: "complete"
+      }, "Merge", { etag: row.etag });
+    } catch (error) {
+      // Re-read after an ambiguous acknowledgement; never overwrite a changed task.
+      if (await this.inspectCareSyncEvidence(event) !== "complete") throw error;
+    }
+    return "complete";
   }
 
   async append(event: SixWeekFollowupEvent, expectedLastEventId?: string): Promise<boolean> {

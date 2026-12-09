@@ -663,6 +663,77 @@ async function run(): Promise<void> {
     assert.equal(closedDetail.response.body.requiresMinistryArea, undefined);
     assert.deepEqual(closedDetail.response.body.ownerOptions, []);
 
+    const previousRecoveryFlag = process.env.FEATURE_SIX_WEEK_CARE_RECOVERY_STATUS;
+    try {
+      async function recoveryRead(roleLabel: string, accessToken: string | null,
+          status: CanonicalStaffIdentity["status"] = "active", unavailable = false) {
+        const context: any = { log: { error: () => undefined } };
+        let recoveryReads = 0;
+        let planReads = 0;
+        await getSixWeekVisitorFollowup(context, {
+          headers: { "x-api-key": settings.HOPE_API_KEY,
+            ...(accessToken ? { authorization: `Bearer ${accessToken}` } : {}) },
+          params: { visitorId: "synthetic-historical-visitor" },
+          query: { careSyncRecovery: "true", role: "pastor" }
+        }, {
+          identity: { resolveSigningKey,
+            readStaffDirectory: async () => [staff({ roleLabel, status })],
+            readMinistryAreas: async () => areas },
+          readPlan: async () => { planReads++; return null; },
+          readCareRecoveryStatus: async (id, actor) => {
+            recoveryReads++;
+            assert.equal(id, "synthetic-historical-visitor");
+            assert.equal(actor.role, "pastor");
+            if (unavailable) throw new Error("Synthetic storage outage");
+            return { tasks: [{ weekNumber: 1, status: "pending", receipt: "pending", reviewRequired: true }] };
+          }
+        });
+        return { response: context.res, recoveryReads, planReads };
+      }
+
+      process.env.FEATURE_SIX_WEEK_CARE_RECOVERY_STATUS = "false";
+      const disabled = await recoveryRead("Pastor", valid);
+      assert.equal(disabled.response.status, 404);
+      assert.equal(disabled.planReads, 1);
+      assert.equal(disabled.recoveryReads, 0);
+
+      process.env.FEATURE_SIX_WEEK_CARE_RECOVERY_STATUS = "true";
+      const authorized = await recoveryRead("Pastor", valid);
+      assert.equal(authorized.response.status, 200);
+      assert.deepEqual(authorized.response.body.careSyncRecovery, {
+        tasks: [{ weekNumber: 1, status: "pending", receipt: "pending", reviewRequired: true }]
+      });
+      assert.equal(authorized.planReads, 0);
+      assert.equal(authorized.recoveryReads, 1);
+      for (const denied of [
+        await recoveryRead("Ministry Leader", valid),
+        await recoveryRead("Staff", valid),
+        await recoveryRead("Admin", valid),
+        await recoveryRead("Pastor", null),
+        await recoveryRead("Pastor", valid, "inactive")
+      ]) {
+        assert([401, 403].includes(denied.response.status));
+        assert.equal(denied.recoveryReads, 0);
+        assert.equal(denied.planReads, 0);
+      }
+      const unavailable = await recoveryRead("Pastor", valid, "active", true);
+      assert.equal(unavailable.response.status, 503);
+      assert.equal(unavailable.response.body.error, "Care synchronization status unavailable");
+
+      process.env.FEATURE_ENTRA_SIX_WEEK_QUEUE_AUTHORIZATION = "false";
+      try {
+        const denied = await recoveryRead("Pastor", valid);
+        assert.equal(denied.response.status, 403);
+        assert.equal(denied.recoveryReads, 0);
+        assert.equal(denied.planReads, 0);
+      } finally {
+        process.env.FEATURE_ENTRA_SIX_WEEK_QUEUE_AUTHORIZATION = settings.FEATURE_ENTRA_SIX_WEEK_QUEUE_AUTHORIZATION;
+      }
+    } finally {
+      if (previousRecoveryFlag === undefined) delete process.env.FEATURE_SIX_WEEK_CARE_RECOVERY_STATUS;
+      else process.env.FEATURE_SIX_WEEK_CARE_RECOVERY_STATUS = previousRecoveryFlag;
+    }
+
     async function pastoralAreas(roleLabel: string, accessToken: string | null,
         status: CanonicalStaffIdentity["status"] = "active", unavailable = false) {
       const context: any = { log: { error: () => undefined } };

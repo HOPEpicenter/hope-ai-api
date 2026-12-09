@@ -7,6 +7,7 @@ import { resolveSixWeekActorAuthorization } from "../_shared/sixWeekStaffActor";
 import { readSixWeekOwnerOptions, readSixWeekTaskCapability } from "../../services/followups/sixWeekVisitorFollowupCommands";
 import { getFeatureFlags } from "../../config/featureFlags";
 import { getSixWeekScriptGuidance } from "../../domain/followups/sixWeekScriptGuidance";
+import { readSixWeekCareRecoveryStatus } from "../../services/followups/readSixWeekCareRecoveryStatus";
 import { readPastoralMinistryAreas } from "../../services/ministryAreas/readPastoralMinistryAreas";
 import {
   readSixWeekVisitorFollowup
@@ -27,6 +28,7 @@ export async function getSixWeekVisitorFollowup(
     readOwnerOptions?: typeof readSixWeekOwnerOptions;
     readPastoralAreas?: typeof readPastoralMinistryAreas;
     readTaskCapability?: typeof readSixWeekTaskCapability;
+    readCareRecoveryStatus?: typeof readSixWeekCareRecoveryStatus;
     identity?: ResolveTrustedMinistryAuthorizationContextDependencies;
   } = {}
 ): Promise<void> {
@@ -56,12 +58,42 @@ export async function getSixWeekVisitorFollowup(
     }
 
     const configuration = getEntraSixWeekQueueAuthorizationConfiguration();
+    const recoveryRequested = getFeatureFlags().sixWeekCareRecoveryStatus &&
+      req?.query?.careSyncRecovery === "true";
+    if (recoveryRequested && !configuration) {
+      context.res = { status: 403,
+        headers: { "content-type": "application/json; charset=utf-8" },
+        body: { ok: false, requestId, error: "Unauthorized" } };
+      return;
+    }
     if (configuration) {
       const verified = await requireAuthenticatedMinistryActor(req, configuration, dependencies.identity);
       if (!verified.ok) {
         context.res = { status: verified.status,
           headers: { "content-type": "application/json; charset=utf-8" },
           body: verified.body };
+        return;
+      }
+      if (recoveryRequested) {
+        if (verified.actor.role !== "pastor" || verified.actor.active !== true) {
+          context.res = { status: 403,
+            headers: { "content-type": "application/json; charset=utf-8" },
+            body: { ok: false, requestId, error: "Unauthorized" } };
+          return;
+        }
+        try {
+          const careSyncRecovery = await (
+            dependencies.readCareRecoveryStatus ?? readSixWeekCareRecoveryStatus
+          )(visitorId, verified.actor);
+          context.res = { status: 200,
+            headers: { "content-type": "application/json; charset=utf-8" },
+            body: { ok: true, requestId, careSyncRecovery } };
+        } catch (error) {
+          logFunctionError(context, "getSixWeekVisitorFollowup.careSyncRecovery", error, { requestId });
+          context.res = { status: 503,
+            headers: { "content-type": "application/json; charset=utf-8" },
+            body: { ok: false, requestId, error: "Care synchronization status unavailable" } };
+        }
         return;
       }
       const plan = await (dependencies.readPlan ?? readSixWeekVisitorFollowup)(

@@ -20,7 +20,7 @@
         @{ File='tests/visitorPermanentRegistrationConsentAdapterStorage.test.ts'; Account='hopevisitor133'; Prefix='HOPE_VISITOR_133'; Count=$null; Authority='true' }
         @{ File='tests/visitorPermanentStaffConsentAuthorityStorage.test.ts'; Account='hopevisitor133'; Prefix='HOPE_VISITOR_133'; Count=28; Authority='true' }
         @{ File='tests/visitorPermanentStaffContactIntentStorage.test.ts'; Account='hopevisitor133'; Prefix='HOPE_VISITOR_133'; Count=$null; Authority='true' }
-        @{ File='tests/visitorPermanentStaffOwnerClaimStorage.test.ts'; Account='hopevisitor133'; Prefix='HOPE_VISITOR_133'; Count=14; Authority='true' }
+        @{ File='tests/visitorPermanentStaffOwnerClaimStorage.test.ts'; Account='hopevisitor133'; Prefix='HOPE_VISITOR_133'; Count=18; Authority='true' }
         @{ File='tests/scopedMinistryWorkflowAuthorityStorage.test.ts'; Account='hopevisitor133'; Prefix='HOPE_VISITOR_133'; Count=1; Authority='true' }
         @{ File='tests/visitorUnifiedConsentStorage.test.ts'; Account='hopevisitor133'; Prefix='HOPE_VISITOR_133'; Count=5; Authority='true' }
     )
@@ -42,6 +42,7 @@
         OTEL_SDK_DISABLED = 'true'
         FEATURE_PERMANENT_VISITOR_CONSENT_GUARD = 'true'
         FEATURE_PERMANENT_VISITOR_CONSENT_AUTHORITY = $null
+        FEATURE_SIX_WEEK_CARE_RECOVERY_STATUS = $null
         FEATURE_PERMANENT_VISITOR_ISOLATED_PILOT = $null
         FEATURE_PERMANENT_VISITOR_STAFF_CONSENT_DECISION = $null
         FEATURE_PERMANENT_PUBLIC_VISIT = $null

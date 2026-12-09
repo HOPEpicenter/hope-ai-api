@@ -12,15 +12,18 @@ import {
   logFunctionError
 } from "../../shared/observability/functionObservability";
 import {
-  resolveFormationMutationActorAuthorization
+  resolveFormationMutationActorAuthorization,
+  authorizeTrustedNextStep
 } from "../../services/authorization/formationMutationActor";
 import { holdAlternateCareOwnership } from "../../services/authorization/holdAlternateCareOwnership";
+import type { ResolveTrustedMinistryAuthorizationContextDependencies } from "../../services/authorization/resolveTrustedMinistryAuthorizationContext";
 
 export type FormationEventConsentDependencies = {
   authorizeActor?: typeof resolveFormationMutationActorAuthorization;
   readRegistrationConsent?: RegistrationConsentReader;
   recordFormation?: typeof recordFormationEventV1;
   ensureTables?: typeof ensureFormationTables;
+  identity?: ResolveTrustedMinistryAuthorizationContextDependencies;
 };
 
 export async function postFormationEvent(context: any, req: any, dependencies: FormationEventConsentDependencies = {}): Promise<void> {
@@ -48,7 +51,10 @@ export async function postFormationEvent(context: any, req: any, dependencies: F
       return;
     }
 
-    const actorAuth =
+    const trustedNextStep = await authorizeTrustedNextStep(
+      req, body?.type, body?.source?.actorId, dependencies.identity, dependencies.authorizeActor
+    );
+    const actorAuth = trustedNextStep ??
       await (dependencies.authorizeActor ?? resolveFormationMutationActorAuthorization)(
         req,
         body?.type,

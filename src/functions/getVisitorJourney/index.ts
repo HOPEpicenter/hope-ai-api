@@ -6,6 +6,7 @@ import { getConnString } from "../_shared/tableClient";
 import { getVisitorById } from "../_shared/visitorsRepository";
 import { readCorrectionAwareFormationProfile } from "../_shared/formation";
 import { readCanonicalJourneyNarrative } from "../../services/journey/readCanonicalJourneyNarrative";
+import { authorizeCompositePersonRead, type CompositePersonReadDependencies } from "../_shared/authorizeCompositePersonRead";
 
 const ENGAGEMENT_TABLE = process.env.ENGAGEMENT_EVENTS_TABLE || "devEngagementEvents";
 const FORMATION_PROFILES_TABLE = process.env.FORMATION_PROFILES_TABLE || "devFormationProfiles";
@@ -18,7 +19,7 @@ function getFormationProfilesTable(): TableClient {
   return getHopeTableClient(FORMATION_PROFILES_TABLE);
 }
 
-export async function getVisitorJourney(context: any, req: any): Promise<void> {
+export async function getVisitorJourney(context: any, req: any, dependencies: CompositePersonReadDependencies = {}): Promise<void> {
   const auth = requireApiKeyForFunction(req);
 
   if (!auth.ok) {
@@ -34,6 +35,12 @@ export async function getVisitorJourney(context: any, req: any): Promise<void> {
 
   if (!visitorId) {
     context.res = { status: 400, body: { ok: false, error: "visitorId required" } };
+    return;
+  }
+
+  const authority = await authorizeCompositePersonRead(req, dependencies);
+  if (!authority.ok) {
+    context.res = { status: authority.status, body: authority.body };
     return;
   }
 

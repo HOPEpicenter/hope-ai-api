@@ -4,7 +4,7 @@ import { getEntraSixWeekQueueAuthorizationConfiguration } from "../../config/ent
 import type { ResolveTrustedMinistryAuthorizationContextDependencies } from "../../services/authorization/resolveTrustedMinistryAuthorizationContext";
 import { resolveSixWeekAdministrativeOverride } from "../_shared/adminStaffActor";
 import { resolveSixWeekActorAuthorization } from "../_shared/sixWeekStaffActor";
-import { readSixWeekOwnerOptions } from "../../services/followups/sixWeekVisitorFollowupCommands";
+import { readSixWeekOwnerOptions, readSixWeekTaskCapability } from "../../services/followups/sixWeekVisitorFollowupCommands";
 import { getFeatureFlags } from "../../config/featureFlags";
 import { getSixWeekScriptGuidance } from "../../domain/followups/sixWeekScriptGuidance";
 import { readPastoralMinistryAreas } from "../../services/ministryAreas/readPastoralMinistryAreas";
@@ -26,6 +26,7 @@ export async function getSixWeekVisitorFollowup(
     resolveActor?: typeof resolveSixWeekActorAuthorization;
     readOwnerOptions?: typeof readSixWeekOwnerOptions;
     readPastoralAreas?: typeof readPastoralMinistryAreas;
+    readTaskCapability?: typeof readSixWeekTaskCapability;
     identity?: ResolveTrustedMinistryAuthorizationContextDependencies;
   } = {}
 ): Promise<void> {
@@ -72,6 +73,14 @@ export async function getSixWeekVisitorFollowup(
           body: { ok: false, requestId, error: "Follow-up plan not found" } };
         return;
       }
+      let taskCapability: Awaited<ReturnType<typeof readSixWeekTaskCapability>> = null;
+      let taskCapabilityUnavailable = false;
+      try {
+        taskCapability = await (dependencies.readTaskCapability ?? readSixWeekTaskCapability)(plan, verified.actor);
+      } catch (error) {
+        taskCapabilityUnavailable = true;
+        logFunctionError(context, "getSixWeekVisitorFollowup.taskCapability", error, { requestId, visitorId });
+      }
       let ownerOptions: Awaited<ReturnType<typeof readSixWeekOwnerOptions>> | undefined;
       let areaOptions: Awaited<ReturnType<typeof readPastoralMinistryAreas>> | undefined;
       const requiresMinistryArea = verified.actor.role === "pastor" &&
@@ -103,6 +112,8 @@ export async function getSixWeekVisitorFollowup(
         headers: { "content-type": "application/json; charset=utf-8" },
         body: {
           ok: true, requestId, plan,
+          ...(taskCapability ? { taskCapability } : {}),
+          ...(taskCapabilityUnavailable ? { taskCapabilityUnavailable: true } : {}),
           ...(verified.actor.role === "pastor" ? {
             pastoralOversight: true,
             pastoralOversightOnly: plan.ownerStaffId !== verified.actor.verifiedStaffId

@@ -76,6 +76,42 @@ still apply, and a failed read is not a missing plan. Requests without those
 administrator headers retain the existing API-key-only read contract; this
 field does not implement administrator-only pilot or scoped Staff reads.
 
+When trusted ministry enforcement is enabled, an active plan read may instead
+include `taskCapability: { expectedLastEventId, expectedConsentRevision,
+weekNumbers }` for its verified current owner. It is omitted unless the
+protected writer, current consent and at least one task are actionable.
+`taskCapabilityUnavailable: true` indicates that capability verification
+failed; it grants no authority. The capability is presentation data, not a
+mutation credential, and contains no registration history or contact details.
+
+Trusted task-outcome requests must include the returned
+`expectedLastEventId` and `expectedConsentRevision`. The backend independently
+reauthorizes the actor and atomically checks both revisions at the protected
+writer. A stale revision or a retry of an already completed or skipped task
+fails with a conflict; clients must refresh before acting. Trusted retries do
+not trigger legacy Care synchronization. With trusted enforcement off, the
+existing request and response contracts remain unchanged.
+
+If a trusted task outcome was committed but its subsequent Care
+synchronization failed, the endpoint responds with status 503 and
+`taskCommitted: true, careSynchronizationPending: true`. This is not
+permission to retry contact. A safe trusted recovery operation remains
+unavailable; completed-task retries still return a conflict.
+
+## Approved Historical Recovery Policy
+
+Historical reconciliation is distinct from new ministry contact. A verified
+active Pastor may reconcile previously authorized and committed Six-Week task
+records, including after an ownership change or consent withdrawal, subject to
+applicable privacy, deletion and retention restrictions. This authority does
+not permit new contact, consent restoration, changes to historical task content
+or general Care ownership mutations.
+
+The approved policy is not yet implemented as a trusted recovery operation.
+The existing repair path cannot establish whether a missing Care record was
+deleted or is subject to a retention restriction. Recovery remains unavailable
+until those restrictions can be verified without resurrecting protected data.
+
 ## Projection Rules
 
 - Exactly six task definitions are backend-owned.

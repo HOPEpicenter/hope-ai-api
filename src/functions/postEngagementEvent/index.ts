@@ -12,9 +12,11 @@ import {
 import { requireApiKeyForFunction } from "../_shared/apiKey";
 import { recordFormationEventV1 } from "../_shared/formation";
 import {
-  resolveFormationMutationActorAuthorization
+  resolveFormationMutationActorAuthorization,
+  authorizeTrustedNextStep
 } from "../../services/authorization/formationMutationActor";
 import { holdAlternateCareOwnership } from "../../services/authorization/holdAlternateCareOwnership";
+import type { ResolveTrustedMinistryAuthorizationContextDependencies } from "../../services/authorization/resolveTrustedMinistryAuthorizationContext";
 
 const service = new EngagementsService(new EngagementEventsRepository());
 
@@ -23,6 +25,7 @@ export type EngagementEventConsentDependencies = {
   readRegistrationConsent?: RegistrationConsentReader;
   recordFormation?: typeof recordFormationEventV1;
   appendEngagement?: typeof service.appendEvent;
+  identity?: ResolveTrustedMinistryAuthorizationContextDependencies;
 };
 
 export async function postEngagementEvent(context: any, req: any, dependencies: EngagementEventConsentDependencies = {}): Promise<void> {
@@ -91,7 +94,10 @@ export async function postEngagementEvent(context: any, req: any, dependencies: 
 
     const type = String(evt.type ?? "").trim();
 
-    const actorAuth =
+    const trustedNextStep = await authorizeTrustedNextStep(
+      req, type, evt.source.actorId, dependencies.identity, dependencies.authorizeActor
+    );
+    const actorAuth = trustedNextStep ??
       await (dependencies.authorizeActor ?? resolveFormationMutationActorAuthorization)(
         req,
         type,

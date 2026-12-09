@@ -1,4 +1,5 @@
 import { requireApiKeyForFunction } from "../_shared/apiKey";
+import { authorizeCompositePersonRead, type CompositePersonReadDependencies } from "../_shared/authorizeCompositePersonRead";
 import {
   ensureTable,
   getFormationProfilesTableClient,
@@ -28,7 +29,7 @@ function parseCursor(val: unknown): string | undefined {
   return text.length > 0 ? text : undefined;
 }
 
-export async function getOpportunityWorklist(context: any, req: any): Promise<void> {
+export async function getOpportunityWorklist(context: any, req: any, dependencies: CompositePersonReadDependencies = {}): Promise<void> {
   const requestId = getRequestId(req);
 
   try {
@@ -39,6 +40,12 @@ export async function getOpportunityWorklist(context: any, req: any): Promise<vo
         headers: { "content-type": "application/json; charset=utf-8" },
         body: auth.body
       };
+      return;
+    }
+
+    const authority = await authorizeCompositePersonRead(req, dependencies);
+    if (!authority.ok) {
+      context.res = { status: authority.status, body: authority.body };
       return;
     }
 

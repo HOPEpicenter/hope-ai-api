@@ -31,7 +31,7 @@ import type { VisitorsRepository } from "../../src/repositories";
 import { postSixWeekVisitorFollowup } from "../../src/functions/postSixWeekVisitorFollowup";
 import { postSixWeekVisitorFollowupStatus } from "../../src/functions/postSixWeekVisitorFollowupStatus";
 import { postSixWeekVisitorFollowupHistoricalCareOutcome } from "../../src/functions/postSixWeekVisitorFollowupHistoricalCareOutcome";
-import { startSixWeekVisitorFollowup, changeSixWeekFollowupStatus, confirmHistoricalSixWeekCareOutcome, assignSixWeekFollowupOwner } from "../../src/services/followups/sixWeekVisitorFollowupCommands";
+import { startSixWeekVisitorFollowup, changeSixWeekFollowupStatus, confirmHistoricalSixWeekCareOutcome, assignSixWeekFollowupOwner, readSixWeekTaskCapability } from "../../src/services/followups/sixWeekVisitorFollowupCommands";
 import { postSixWeekVisitorFollowupTaskOutcome } from "../../src/functions/postSixWeekVisitorFollowupTaskOutcome";
 import { recordSixWeekTaskOutcome } from "../../src/services/followups/sixWeekVisitorFollowupCommands";
 import { applyActivityIntelligenceResolution } from "../../src/services/followups/applyActivityIntelligenceResolution";
@@ -569,6 +569,17 @@ async function run(): Promise<void> {
           },
           readRegistrationConsent: async () => { consentReads++; return options.consent ?? "granted"; }
         }),
+        readTaskCapability: (plan, actor) => readSixWeekTaskCapability(plan, actor, {
+          readActor: async () => ({ staffId: actor.verifiedStaffId, status: "active", roleLabel }),
+          readRegistrationConsent: async () => options.consent ?? "granted",
+          readConsentAuthority: async () => ({
+            status: "ready", state: { version: 1, revision: 1, effective: "granted", pending: null, evidenceId: "synthetic" }
+          }),
+          repository: {
+            listByVisitor: async () => [], append: async () => false,
+            recordConsentProtectedTaskOutcome: async () => "recorded"
+          }
+        }),
         readOwnerOptions: (plan, actorId, override, dependencies) => {
           optionReads++;
           if (options.ownerFailure) throw new Error("Synthetic owner authority unavailable");
@@ -596,6 +607,10 @@ async function run(): Promise<void> {
     const ownDetail = await detail("Care Team Staff", "queue-own", valid);
     assert.equal(ownDetail.response.status, 200);
     assert.deepEqual(ownDetail.response.body.ownerOptions, []);
+    assert.deepEqual(ownDetail.response.body.taskCapability, {
+      expectedLastEventId: "queue-own-owner", expectedConsentRevision: 1,
+      weekNumbers: [1, 2, 3, 4, 5, 6]
+    });
     assert.equal(ownDetail.optionReads, 0);
     for (const denied of [
       await detail("Care Team Staff", "queue-other", valid),
@@ -608,6 +623,7 @@ async function run(): Promise<void> {
     }
     const ledDetail = await detail("Ministry Leader", "queue-own", valid);
     assert.equal(ledDetail.response.status, 200);
+    assert.ok(ledDetail.response.body.taskCapability);
     assert.deepEqual(ledDetail.response.body.ownerOptions.map((x: { staffId: string }) => x.staffId), ["team-staff"]);
     const pastorDetail = await detail("Pastor", "queue-unscoped", valid);
     assert.equal(pastorDetail.response.status, 200);
@@ -794,7 +810,7 @@ async function run(): Promise<void> {
     }
 
     async function taskRequest(roleLabel: string, visitorId: string, accessToken: string | null,
-        consent: "granted" | "declined" = "granted", conflict = false) {
+        consent: "granted" | "declined" = "granted", conflict = false, syncFailure = false) {
       const context: any = { log: { error: () => undefined } };
       let reads = 0;
       let writes = 0;
@@ -806,7 +822,8 @@ async function run(): Promise<void> {
           "x-admin-api-key": "synthetic-admin" },
         params: { visitorId, weekNumber: "1" },
         body: { actorId: "forged", administrativeOverrideVerified: true,
-          disposition: "completed", contactMethod: "none", outcome: "Synthetic task" }
+          disposition: "completed", contactMethod: syncFailure ? "call" : "none", outcome: "Synthetic task",
+          expectedLastEventId: visitorId + "-owner", expectedConsentRevision: 1 }
       }, {
         identity: { resolveSigningKey, readStaffDirectory: async () => [staff({ roleLabel })],
           readMinistryAreas: async () => areas },
@@ -817,14 +834,18 @@ async function run(): Promise<void> {
           readRegistrationConsent: async () => consent,
           now: () => "2026-12-07T12:00:00.000Z",
           newEventId: () => "queue-task-1",
-          recordCareEvent: async () => { careWrites++; },
+          recordCareEvent: async () => {
+            careWrites++;
+            if (syncFailure) throw new Error("Synthetic Care synchronization failure");
+          },
           repository: {
             listByVisitor: async id => { reads++; return localEvents.filter(event => event.visitorId === id); },
             append: async () => { throw new Error("Legacy append must not run"); },
-            recordConsentProtectedTaskOutcome: async (event, revision) => {
+            recordConsentProtectedTaskOutcome: async (event, revision, consentRevision) => {
               writes++;
               assert.equal(event.actorId, "synthetic-staff-1");
               assert.equal(revision, visitorId + "-owner");
+              assert.equal(consentRevision, 1);
               if (conflict) return "conflict";
               localEvents.push(event);
               return "recorded";
@@ -838,6 +859,12 @@ async function run(): Promise<void> {
     assert.equal(ownTask.response.status, 202);
     assert.equal(ownTask.writes, 1);
     assert.equal(ownTask.response.body.plan.tasks[0].completedBy, "synthetic-staff-1");
+    const pendingTask = await taskRequest("Care Team Staff", "queue-own", valid, "granted", false, true);
+    assert.equal(pendingTask.response.status, 503);
+    assert.equal(pendingTask.response.body.taskCommitted, true);
+    assert.equal(pendingTask.response.body.careSynchronizationPending, true);
+    assert.equal(pendingTask.writes, 1);
+    assert.equal(pendingTask.careWrites, 1);
     for (const denied of [
       await taskRequest("Care Team Staff", "queue-other", valid),
       await taskRequest("Ministry Leader", "queue-team", valid),

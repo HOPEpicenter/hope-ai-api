@@ -144,7 +144,8 @@ export class SixWeekFollowupEventsRepository {
 
   async recordConsentProtectedTaskOutcome(
     event: SixWeekFollowupEvent,
-    expectedLastEventId?: string
+    expectedLastEventId?: string,
+    expectedConsentRevision?: number
   ): Promise<"recorded" | "conflict" | "blocked" | "unavailable"> {
     if (!contactWriterHoldEnabled()) return "unavailable";
 
@@ -155,7 +156,7 @@ export class SixWeekFollowupEventsRepository {
 
     return createPermanentVisitorConsentRepository(
       table, true
-    ).appendStaffTaskOutcome(event, expectedLastEventId);
+    ).appendStaffTaskOutcome(event, expectedLastEventId, expectedConsentRevision);
   }
 
   async append(event: SixWeekFollowupEvent, expectedLastEventId?: string): Promise<boolean> {

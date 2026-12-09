@@ -11,6 +11,8 @@ import { requireApiKey } from "../../shared/auth/requireApiKey";
 import { EngagementRepository } from "../../storage/engagementRepository";
 import { EngagementSummaryRepository } from "../../storage/engagementSummaryRepository";
 import { holdAlternateCareOwnership } from "../../services/authorization/holdAlternateCareOwnership";
+import { authorizeTrustedNextStep } from "../../services/authorization/formationMutationActor";
+import { requireRegistrationEventContactPermission } from "../../services/followups/requireRegistrationEventContactPermission";
 
 export const engagementsRouter = Router();
 
@@ -18,8 +20,8 @@ const timelineService = new EngagementsService(new EngagementEventsRepository())
 
 engagementsRouter.use(requireApiKey);
 
-const engagementRepo = new EngagementRepository();
-const engagementSummaryRepo = new EngagementSummaryRepository();
+let engagementRepo: EngagementRepository | undefined;
+let engagementSummaryRepo: EngagementSummaryRepository | undefined;
 
 // POST /api/engagements
 // body: { visitorId, type, channel?, notes?, note?, occurredAt?, id? }
@@ -28,6 +30,13 @@ engagementsRouter.post("/engagements", async (req, res) => {
     const { id, visitorId, type, channel, notes, occurredAt } = req.body ?? {};
     const ownershipHold = holdAlternateCareOwnership(type);
     if (ownershipHold) return res.status(ownershipHold.status).set("cache-control", "no-store").json(ownershipHold.body);
+
+    const trustedNextStep = await authorizeTrustedNextStep(req, type, req.body?.source?.actorId);
+    if (trustedNextStep && !trustedNextStep.ok) return res.status(trustedNextStep.status).json(trustedNextStep.body);
+    if (trustedNextStep) {
+      const failure = await requireRegistrationEventContactPermission(visitorId, type, req.body?.data);
+      if (failure) return res.status(failure.status).json({ ok: false, error: failure.error });
+    }
 
     if (!visitorId || typeof visitorId !== "string") {
       return res.status(400).json({ ok: false, error: "visitorId is required" });
@@ -41,7 +50,7 @@ engagementsRouter.post("/engagements", async (req, res) => {
     const occurredAtFinal =
       occurredAt ? new Date(occurredAt).toISOString() : new Date().toISOString();
 
-    const created = await engagementRepo.create({
+    const created = await (engagementRepo ??= new EngagementRepository()).create({
       id,
       visitorId,
       type,
@@ -65,7 +74,7 @@ engagementsRouter.get("/visitors/:id/engagements", async (req, res) => {
     const cursor = (req.query.cursor as any) ?? undefined;
 
     const limit = Math.max(1, Math.min(parseInt(limitRaw, 10) || 50, 200));
-    const items = await engagementRepo.listByVisitor(visitorId, limit, cursor);
+    const items = await (engagementRepo ??= new EngagementRepository()).listByVisitor(visitorId, limit, cursor);
 
     const nextCursor =
       items.length > 0 && items.length >= limit
@@ -111,7 +120,7 @@ engagementsRouter.get("/visitors/:id/engagements/v1", async (req, res) => {
 engagementsRouter.get("/visitors/:id/engagements/summary", async (req, res) => {
   try {
     const visitorId = req.params.id;
-    const summary = await engagementSummaryRepo.get(visitorId);
+    const summary = await (engagementSummaryRepo ??= new EngagementSummaryRepository()).get(visitorId);
     return res.status(200).json({ ok: true, visitorId, summary: summary ?? null });
   } catch (e: any) {
     console.error("[engagements] GET /visitors/:id/engagements/summary failed", e);

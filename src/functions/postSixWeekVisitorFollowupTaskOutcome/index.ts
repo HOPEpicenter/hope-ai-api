@@ -58,12 +58,15 @@ export async function postSixWeekVisitorFollowupTaskOutcome(
         outcome: body.outcome,
         careOutcome: body.careOutcome,
         notes: body.notes,
+        expectedLastEventId: body.expectedLastEventId,
+        expectedConsentRevision: body.expectedConsentRevision,
         actorId: verified.actor.verifiedStaffId
       }, { trustedMinistryActor: verified.actor });
       context.res = { status: result.status,
         headers: { "content-type": "application/json; charset=utf-8" },
         body: result.accepted ? { ok: true, requestId, ...result } :
-          { ok: false, requestId, error: result.error } };
+          { ok: false, requestId, error: result.error,
+            ...(result.taskCommitted ? { taskCommitted: true, careSynchronizationPending: true } : {}) } };
       return;
     }
     const actorAuth = await (dependencies.resolveActor ?? resolveSixWeekActorAuthorization)(req);

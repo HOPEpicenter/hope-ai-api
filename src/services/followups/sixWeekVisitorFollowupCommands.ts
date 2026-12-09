@@ -20,6 +20,9 @@ import {
   projectSixWeekVisitorFollowup
 } from "../../domain/followups/projectSixWeekVisitorFollowup";
 import { SixWeekFollowupEventsRepository } from "../../repositories/sixWeekFollowupEventsRepository";
+import { createPermanentVisitorConsentRepository, type ConsentAuthorityRead } from "../../repositories/permanentVisitorConsentRepository";
+import { permitsContactWork } from "../../domain/followups/permanentVisitorConsentAuthority";
+import { getTableClient } from "../../functions/_shared/tableClient";
 import {
   getVisitorById
 } from "../../functions/_shared/visitorsRepository";
@@ -73,6 +76,7 @@ export type SixWeekFollowupCommandDependencies = {
   readRegistrationConsent?: (
     visitorId: string
   ) => Promise<RegistrationConsent>;
+  readConsentAuthority?: (visitorId: string) => Promise<ConsentAuthorityRead>;
 };
 
 export type SixWeekFollowupCommandSuccess = {
@@ -88,6 +92,8 @@ export type SixWeekFollowupCommandFailure = {
   accepted: false;
   status: number;
   error: string;
+  taskCommitted?: true;
+  careSynchronizationPending?: true;
 };
 
 export type SixWeekFollowupCommandResult =
@@ -121,6 +127,8 @@ export type RecordSixWeekTaskOutcomeInput = {
   careOutcome?: SixWeekCareOutcome | null;
   notes?: string | null;
   actorId: string;
+  expectedLastEventId?: string;
+  expectedConsentRevision?: number;
   administrativeOverrideVerified?: true;
 };
 
@@ -283,6 +291,41 @@ async function requireCurrentRegistrationConsent(
       "Follow-up consent could not be verified"
     );
   }
+}
+
+export async function readSixWeekTaskCapability(
+  plan: SixWeekVisitorFollowupPlan,
+  actor: MinistryAuthorizationContextV1,
+  dependencies: SixWeekFollowupCommandDependencies = {}
+): Promise<{ expectedLastEventId: string; expectedConsentRevision: number; weekNumbers: number[] } | null> {
+  const repository = repositoryFor(dependencies);
+  if (!actor || actor.active !== true || plan.status !== "active" ||
+      plan.ownerStaffId !== actor.verifiedStaffId ||
+      !mayReadSixWeekPlan(plan, actor) ||
+      !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(plan.lastEventId) ||
+      !contactWriterHoldEnabled() ||
+      typeof repository.recordConsentProtectedTaskOutcome !== "function") return null;
+
+  const weekNumbers = plan.tasks.filter(task =>
+    task.status !== "completed" && task.status !== "skipped"
+  ).map(task => task.weekNumber);
+  if (!weekNumbers.length) return null;
+
+  const actorResult = await requireActiveActor(actor.verifiedStaffId, dependencies);
+  if (actorResult.failure || actorResult.actor.staffId !== actor.verifiedStaffId ||
+      resolveTrustedMinistryRole({
+        status: actorResult.actor.status, roleLabel: actorResult.actor.roleLabel ?? null
+      }) !== actor.role) return null;
+  const consentFailure = await requireCurrentRegistrationConsent(plan.visitorId, dependencies, true);
+  if (consentFailure?.status === 503) throw new Error("Task consent authority unavailable");
+  if (consentFailure) return null;
+
+  const authority = await (dependencies.readConsentAuthority ?? (id =>
+    createPermanentVisitorConsentRepository(getTableClient("VisitorFollowupEvents"), true).read(id)
+  ))(plan.visitorId);
+  if (authority.status === "unavailable") throw new Error("Task consent authority unavailable");
+  if (authority.status !== "ready" || !permitsContactWork(authority.state)) return null;
+  return { expectedLastEventId: plan.lastEventId, expectedConsentRevision: authority.state.revision, weekNumbers };
 }
 
 function requirePlanOwnerAuthorization(
@@ -791,6 +834,11 @@ export async function recordSixWeekTaskOutcome(
   if (getEntraSixWeekQueueAuthorizationConfiguration() && trusted === undefined) {
     return commandFailure(403, "Verified ministry identity is required");
   }
+  if (trusted !== undefined &&
+      (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(input.expectedLastEventId ?? "") ||
+       !Number.isSafeInteger(input.expectedConsentRevision) || (input.expectedConsentRevision ?? 0) < 1)) {
+    return commandFailure(400, "Current plan and consent revisions are required");
+  }
   const actorResult = await requireActiveActor(actorId, dependencies);
   if (actorResult.failure) return actorResult.failure;
 
@@ -812,6 +860,9 @@ export async function recordSixWeekTaskOutcome(
     // Oversight is not authority to record another person's task.
     if (existing.ownerStaffId !== actorId) {
       return commandFailure(403, "Only the assigned follow-up owner may perform this action");
+    }
+    if (existing.lastEventId !== input.expectedLastEventId) {
+      return commandFailure(409, "Follow-up plan or consent changed");
     }
     if (!contactWriterHoldEnabled() ||
         typeof repository.recordConsentProtectedTaskOutcome !== "function") {
@@ -844,6 +895,9 @@ export async function recordSixWeekTaskOutcome(
 
   if (!task) return commandFailure(404, "Follow-up task not found");
   if (task.status === "completed" || task.status === "skipped") {
+    if (trusted !== undefined) {
+      return commandFailure(409, "Task is no longer actionable; refresh the plan");
+    }
     const storedTaskEvent = (
       await repository.listByVisitor(visitorId)
     ).find(
@@ -951,7 +1005,8 @@ export async function recordSixWeekTaskOutcome(
       repository.recordConsentProtectedTaskOutcome) {
     const write =
       await repository.recordConsentProtectedTaskOutcome(
-        event, trusted !== undefined ? existing.lastEventId : undefined
+        event, trusted !== undefined ? existing.lastEventId : undefined,
+        trusted !== undefined ? input.expectedConsentRevision : undefined
       );
 
     if (write === "blocked") {
@@ -984,9 +1039,15 @@ export async function recordSixWeekTaskOutcome(
         recordCareEvent: dependencies.recordCareEvent
       });
     } catch {
-      return commandFailure(
-        503, "Task recorded; Care synchronization pending"
-      );
+      return trusted !== undefined
+        ? {
+            accepted: false,
+            status: 503,
+            error: "Task recorded; Care synchronization pending",
+            taskCommitted: true,
+            careSynchronizationPending: true
+          }
+        : commandFailure(503, "Task recorded; Care synchronization pending");
     }
 
     return {

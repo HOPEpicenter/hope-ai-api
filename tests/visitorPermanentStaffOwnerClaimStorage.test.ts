@@ -21,13 +21,15 @@ import {
 
 import { test } from "node:test";
 import { strict as assert } from "node:assert";
+import { spawnSync } from "node:child_process";
 import type { TransactionAction } from "@azure/data-tables";
 import { createIsolatedVisitorTestTable } from "./permanentVisitorIsolatedTestTable";
 import { createPermanentVisitorConsentRepository } from "../src/repositories/permanentVisitorConsentRepository";
 import { getTableClient } from "../src/functions/_shared/tableClient";
 import { MinistryAreaEventsRepository } from "../src/repositories/ministryAreaEventsRepository";
-import { SixWeekFollowupEventsRepository } from "../src/repositories/sixWeekFollowupEventsRepository";
-import { assignSixWeekFollowupOwner, recordSixWeekTaskOutcome, readSixWeekTaskCapability } from "../src/services/followups/sixWeekVisitorFollowupCommands";
+import { SixWeekFollowupEventsRepository, toSixWeekFollowupEventEntity } from "../src/repositories/sixWeekFollowupEventsRepository";
+import { assignSixWeekFollowupOwner, recordSixWeekTaskOutcome, readSixWeekTaskCapability, confirmHistoricalSixWeekCareOutcome } from "../src/services/followups/sixWeekVisitorFollowupCommands";
+import { readSixWeekCareRecoveryStatus } from "../src/services/followups/readSixWeekCareRecoveryStatus";
 import {
   PUBLIC_VISITOR_SYSTEM_ORIGIN,
   projectSixWeekVisitorFollowup,
@@ -54,16 +56,25 @@ for (const scenario of [
   "task_withdrawal_race",
   "task_contact_recovery",
   "task_contact_week_six",
-  "trusted_care_sync_pending"
+  "task_contact_controlled_retry",
+  "task_contact_duplicate_race",
+  "trusted_care_sync_pending",
+  "care_sync_evidence_acknowledgement_lost",
+  "care_sync_evidence_write_failure"
 ] as const) {
   test(`atomic Staff owner claim: ${scenario}`, async () => {
     const table = createIsolatedVisitorTestTable("VisitorFollowupEvents");
 
     const savedFlag = process.env.FEATURE_PERMANENT_VISITOR_CONSENT_AUTHORITY;
     const savedCutover = process.env.HOPE_PERMANENT_VISITOR_CONSENT_CUTOVER;
+    const savedRecoveryFlag = process.env.FEATURE_SIX_WEEK_CARE_RECOVERY_STATUS;
 
     process.env.FEATURE_PERMANENT_VISITOR_CONSENT_AUTHORITY = "true";
     process.env.HOPE_PERMANENT_VISITOR_CONSENT_CUTOVER = stamp;
+    process.env.FEATURE_SIX_WEEK_CARE_RECOVERY_STATUS =
+      ["task_without_contact", "task_contact_controlled_retry", "task_contact_duplicate_race",
+        "trusted_care_sync_pending", "care_sync_evidence_acknowledgement_lost",
+        "care_sync_evidence_write_failure"].includes(scenario) ? "true" : "false";
 
     try {
       await table.createTable();
@@ -276,7 +287,9 @@ for (const scenario of [
           assert.equal(await readSixWeekTaskCapability(ownershipChanged.plan, newActor, {
             ...taskDependencies, trustedMinistryActor: newActor
           }), null);
-        } else if (scenario === "trusted_care_sync_pending") {
+        } else if (scenario === "trusted_care_sync_pending" ||
+                   scenario === "care_sync_evidence_acknowledgement_lost" ||
+                   scenario === "care_sync_evidence_write_failure") {
           const actorId = "synthetic-staff-a";
           const claimed = await claim(actorId);
           assert(claimed.accepted);
@@ -292,7 +305,11 @@ for (const scenario of [
             readConsentAuthority: (id: string) => authority.read(id),
             now: () => "2026-11-24T14:00:00.000Z",
             newEventId: () => "synthetic-pending-task",
-            recordCareEvent: async () => { throw new Error("Synthetic Care outage"); }
+            recordCareEvent: async () => {
+              if (scenario === "trusted_care_sync_pending") {
+                throw new Error("Synthetic Care outage");
+              }
+            }
           };
           const capability = await readSixWeekTaskCapability(claimed.plan, actor, dependencies);
           assert(capability);
@@ -302,16 +319,122 @@ for (const scenario of [
             expectedLastEventId: capability.expectedLastEventId,
             expectedConsentRevision: capability.expectedConsentRevision
           };
-          const result = await recordSixWeekTaskOutcome(input, dependencies);
-          assert.equal(result.accepted, false);
-          if (result.accepted) throw new Error("Expected synchronization failure");
-          assert.equal(result.status, 503);
-          assert.equal(result.taskCommitted, true);
-          assert.equal(result.careSynchronizationPending, true);
+          const prototype = Object.getPrototypeOf(table) as typeof table;
+          const originalUpdate = prototype.updateEntity;
+          let evidenceWriteAttempted = false;
+          if (scenario !== "trusted_care_sync_pending") {
+            prototype.updateEntity = async function (
+              this: typeof table, ...args: Parameters<typeof originalUpdate>
+            ) {
+              if (this.url === table.url &&
+                  args[0].partitionKey === visitorId &&
+                  args[0].rowKey === "1000__task-01-outcome" &&
+                  "careSyncStatus" in args[0]) {
+                evidenceWriteAttempted = true;
+                if (scenario === "care_sync_evidence_acknowledgement_lost") {
+                  await originalUpdate.apply(this, args);
+                }
+                throw new Error("Synthetic acknowledgement failure");
+              }
+              return originalUpdate.apply(this, args);
+            };
+          }
+          let result;
+          try {
+            result = await recordSixWeekTaskOutcome(input, dependencies);
+          } finally {
+            prototype.updateEntity = originalUpdate;
+          }
+          if (scenario === "care_sync_evidence_acknowledgement_lost") {
+            assert.equal(result.accepted, true);
+            assert.equal(evidenceWriteAttempted, true);
+          } else {
+            assert.equal(result.accepted, false);
+            if (result.accepted) throw new Error("Expected synchronization failure");
+            assert.equal(result.status, 503);
+            assert.equal(result.taskCommitted, true);
+            assert.equal(result.careSynchronizationPending, true);
+            if (scenario === "care_sync_evidence_write_failure") {
+              assert.equal(evidenceWriteAttempted, true);
+            }
+          }
           const persisted = await repository.listByVisitor(visitorId);
-          assert.equal(persisted.filter(event => event.eventId === "synthetic-pending-task").length, 1);
+          const taskEvent = persisted.find(event => event.eventId === "synthetic-pending-task");
+          assert(taskEvent);
+          assert.equal(persisted.filter(event => event.eventId === taskEvent.eventId).length, 1);
           assert.equal(projectSixWeekVisitorFollowup(persisted)?.tasks[0].status, "completed");
-          assert.equal((await recordSixWeekTaskOutcome(input, dependencies)).status, 409);
+          const restartedRepository = new SixWeekFollowupEventsRepository(table);
+          assert.equal(
+            await restartedRepository.inspectCareSyncEvidence(taskEvent),
+            scenario === "care_sync_evidence_acknowledgement_lost" ? "complete" : "review_required"
+          );
+          const raw = await table.getEntity<{ careSyncStatus: string }>(
+            visitorId, "1000__task-01-outcome"
+          );
+          assert.equal(raw.careSyncStatus,
+            scenario === "care_sync_evidence_acknowledgement_lost" ? "complete" : "pending");
+          const pastor = { ...actor, role: "pastor" as const };
+          const expectedRecoveryStatus = {
+            tasks: [{
+              weekNumber: 1,
+              status: scenario === "care_sync_evidence_acknowledgement_lost"
+                ? "review_required" : "pending",
+              receipt: scenario === "care_sync_evidence_acknowledgement_lost"
+                ? "complete" : "pending",
+              reviewRequired: true
+            }]
+          };
+          assert.deepEqual(
+            await readSixWeekCareRecoveryStatus(visitorId, pastor, restartedRepository),
+            expectedRecoveryStatus
+          );
+          assert.deepEqual(
+            await readSixWeekCareRecoveryStatus(visitorId, pastor, restartedRepository),
+            expectedRecoveryStatus
+          );
+          await assert.rejects(readSixWeekCareRecoveryStatus(visitorId, actor, restartedRepository));
+          assert.equal((await table.getEntity<{ careSyncStatus: string }>(
+            visitorId, "1000__task-01-outcome"
+          )).etag, raw.etag);
+          const trustedRetry = await recordSixWeekTaskOutcome(input, dependencies);
+          assert.equal(trustedRetry.accepted, false);
+          if (trustedRetry.accepted) throw new Error("Expected review hold");
+          assert.equal(trustedRetry.status, 409);
+          assert.match(trustedRetry.error, /requires review/);
+          if (scenario === "trusted_care_sync_pending") {
+            const restarted = spawnSync(process.execPath, [
+              "-e",
+              `const { createIsolatedVisitorTestTable } = require(process.argv[1]);
+               const { SixWeekFollowupEventsRepository } = require(process.argv[2]);
+               const repository = new SixWeekFollowupEventsRepository(createIsolatedVisitorTestTable("VisitorFollowupEvents"));
+               repository.inspectCareSyncEvidence(JSON.parse(process.argv[3]))
+                 .then(result => console.log(result))
+                 .catch(error => { console.error(error.message); process.exitCode = 1; });`,
+              require.resolve("./permanentVisitorIsolatedTestTable"),
+              require.resolve("../src/repositories/sixWeekFollowupEventsRepository"),
+              JSON.stringify(taskEvent)
+            ], { encoding: "utf8" });
+            assert.equal(restarted.status, 0, restarted.stderr);
+            assert.equal(restarted.stdout.trim(), "review_required");
+            const { etag, timestamp, careSyncStatus, ...legacyRow } = raw;
+            assert(etag);
+            await table.updateEntity({
+              ...legacyRow,
+              partitionKey: visitorId,
+              rowKey: "1000__task-01-outcome"
+            }, "Replace", { etag });
+            assert.equal(await restartedRepository.inspectCareSyncEvidence(taskEvent), "review_required");
+            assert.deepEqual(await readSixWeekCareRecoveryStatus(visitorId, pastor, restartedRepository), {
+              tasks: [{ weekNumber: 1, status: "review_required", receipt: "missing", reviewRequired: true }]
+            });
+            await table.updateEntity({
+              partitionKey: visitorId,
+              rowKey: "1000__task-01-outcome",
+              careSyncStatus: "invalid"
+            }, "Merge");
+            await assert.rejects(restartedRepository.inspectCareSyncEvidence(taskEvent));
+            await assert.rejects(readSixWeekCareRecoveryStatus(visitorId, pastor, restartedRepository));
+          }
         } else if (scenario === "authorized_claim") {
           const inactive = await claim("synthetic-inactive", false);
           assert.equal(inactive.accepted, false);
@@ -335,7 +458,9 @@ for (const scenario of [
           (scenario === "task_without_contact" || scenario === "task_resume_withdrawal_race") ||
           scenario === "task_withdrawal_race" ||
           scenario === "task_contact_recovery" ||
-          scenario === "task_contact_week_six"
+          scenario === "task_contact_week_six" ||
+          scenario === "task_contact_controlled_retry" ||
+          scenario === "task_contact_duplicate_race"
         ) {
           const actorId = "synthetic-staff-a";
 
@@ -581,7 +706,8 @@ for (const scenario of [
                 staffId: id,
                 status: "active"
               }),
-              ...(scenario === "task_contact_recovery" || scenario === "task_contact_week_six" ? {} : {
+              ...(scenario === "task_contact_recovery" || scenario === "task_contact_week_six" ||
+                  scenario === "task_contact_controlled_retry" ? {} : {
                 recordCareEvent: async () => {
                   careWrites++;
                   throw Error("Unexpected Care contact write");
@@ -591,6 +717,9 @@ for (const scenario of [
           }
 
           if (scenario === "task_without_contact") {
+            repository.completeCareSyncEvidence = async () => {
+              throw new Error("No-contact tasks must not access receipt completion");
+            };
             const unauthorized = await recordTask(
               1, "none", "synthetic-staff-b"
             );
@@ -627,10 +756,49 @@ for (const scenario of [
               e.type === "six_week_followup.task_completed" ||
               e.type === "six_week_followup.task_skipped"
             ).length, 2);
+            for (const week of ["01", "02"]) {
+              const row = await table.getEntity<{ careSyncStatus?: string }>(
+                visitorId, `1000__task-${week}-outcome`
+              );
+              assert.equal(row.careSyncStatus, undefined);
+            }
 
+          } else if (scenario === "task_contact_duplicate_race") {
+            process.env.FEATURE_PERMANENT_VISITOR_CONSENT_AUTHORITY = "false";
+            let careAttempts = 0;
+            const racingRepository = {
+              listByVisitor: repository.listByVisitor.bind(repository),
+              append: async (event: SixWeekFollowupEvent) => {
+                assert.equal(await repository.append(event), true);
+                return false;
+              }
+            };
+            let raced;
+            try {
+              raced = await recordSixWeekTaskOutcome({
+                visitorId, actorId, weekNumber: 1, disposition: "completed",
+                contactMethod: "call", outcome: "Synthetic outcome"
+              }, {
+                repository: racingRepository,
+                readActor: async id => ({ staffId: id, status: "active" }),
+                now: () => taskStamp, newEventId: () => "synthetic-racing-task",
+                recordCareEvent: async () => { careAttempts++; }
+              });
+            } finally {
+              process.env.FEATURE_PERMANENT_VISITOR_CONSENT_AUTHORITY = "true";
+            }
+            assert.equal(raced.accepted, false);
+            if (raced.accepted) throw new Error("Expected review hold");
+            assert.equal(raced.status, 409);
+            assert.match(raced.error, /requires review/);
+            assert.equal(careAttempts, 0);
+            const events = await repository.listByVisitor(visitorId);
+            assert.equal(events.filter(event => event.eventId === "synthetic-racing-task").length, 1);
+            assert.equal(projectSixWeekVisitorFollowup(events)?.tasks[0].status, "completed");
           } else if (
             scenario === "task_contact_recovery" ||
-            scenario === "task_contact_week_six"
+            scenario === "task_contact_week_six" ||
+            scenario === "task_contact_controlled_retry"
           ) {
             const care = getFormationEventsTableClient();
             const profiles = getFormationProfilesTableClient();
@@ -650,6 +818,72 @@ for (const scenario of [
               await profiles.createTable();
 
               try {
+                if (scenario === "task_contact_controlled_retry") {
+                  const first = await recordTask(1, "call");
+                  assert(first.accepted);
+                  const taskKey = "1000__task-01-outcome";
+                  const taskBefore = await table.getEntity<{ careSyncStatus: string }>(visitorId, taskKey);
+                  assert.equal(taskBefore.careSyncStatus, "complete");
+                  const careKey = `${taskStamp}__synthetic-task-1:care-contact`;
+                  await care.getEntity(visitorId, careKey);
+                  const originalPlanEvents = await repository.listByVisitor(visitorId);
+                  const originalProfile = await getFormationProfileByVisitorId(profiles, visitorId);
+                  const originalTimeline = await new GlobalTimelineRepository().read(200);
+                  await care.deleteEntity(visitorId, careKey);
+                  for (let attempt = 0; attempt < 2; attempt++) {
+                    const retry = await recordTask(1, "call");
+                    assert.equal(retry.accepted, false);
+                    if (retry.accepted) throw new Error("Expected review hold");
+                    assert.equal(retry.status, 409);
+                    assert.match(retry.error, /requires review/);
+                  }
+                  await assert.rejects(care.getEntity(visitorId, careKey),
+                    (error: { statusCode?: number }) => error.statusCode === 404);
+                  assert.deepEqual(await repository.listByVisitor(visitorId), originalPlanEvents);
+                  assert.deepEqual(await getFormationProfileByVisitorId(profiles, visitorId), originalProfile);
+                  assert.deepEqual(await new GlobalTimelineRepository().read(200), originalTimeline);
+                  assert.equal((await table.getEntity(visitorId, taskKey)).etag, taskBefore.etag);
+                  assert.equal(projectSixWeekVisitorFollowup(originalPlanEvents)?.tasks[0].status, "completed");
+                  const oldTask: SixWeekFollowupEvent = {
+                    visitorId, eventId: "synthetic-old-week-six", actorId,
+                    type: "six_week_followup.task_completed", occurredAt: taskStamp,
+                    data: { weekNumber: 6, contactMethod: "call", outcome: "Historical outcome",
+                      notes: null, careOutcome: null }
+                  };
+                  await table.createEntity(toSixWeekFollowupEventEntity(oldTask));
+                  let historicalCareWrites = 0;
+                  const confirm = () => confirmHistoricalSixWeekCareOutcome({
+                    visitorId, actorId, weekNumber: 6, careOutcome: "connected"
+                  }, {
+                    repository, readActor: async id => ({ staffId: id, status: "active" }),
+                    recordCareEvent: async () => { historicalCareWrites++; }
+                  });
+                  const beforeConfirm = await repository.listByVisitor(visitorId);
+                  const firstConfirmation = await confirm();
+                  assert.equal(firstConfirmation.accepted, false);
+                  if (firstConfirmation.accepted) throw new Error("Expected review hold");
+                  assert.equal(firstConfirmation.status, 409);
+                  assert.match(firstConfirmation.error, /requires review/);
+                  assert.deepEqual(await repository.listByVisitor(visitorId), beforeConfirm);
+                  assert.equal(await repository.append({
+                    visitorId, eventId: "synthetic-existing-confirmation", actorId,
+                    type: "six_week_followup.task_care_outcome_recorded", occurredAt: "2026-11-24T15:00:00.000Z",
+                    data: { weekNumber: 6, careOutcome: "connected", notes: null }
+                  }), true);
+                  const priorHistory = await repository.listByVisitor(visitorId);
+                  const repeatedConfirmation = await confirm();
+                  assert.equal(repeatedConfirmation.accepted, false);
+                  if (repeatedConfirmation.accepted) throw new Error("Expected review hold");
+                  assert.equal(repeatedConfirmation.status, 409);
+                  assert.match(repeatedConfirmation.error, /requires review/);
+                  assert.equal(historicalCareWrites, 0);
+                  assert.deepEqual(await repository.listByVisitor(visitorId), priorHistory);
+                  assert.deepEqual(await getFormationProfileByVisitorId(profiles, visitorId), originalProfile);
+                  assert.deepEqual(await new GlobalTimelineRepository().read(200), originalTimeline);
+                  await assert.rejects(care.getEntity(visitorId, `${taskStamp}__synthetic-old-week-six:care-contact`),
+                    (error: { statusCode?: number }) => error.statusCode === 404);
+                  return;
+                }
                 if (scenario === "task_contact_week_six") {
                   // Complete the earlier weeks using the
                   // existing consent-protected Staff command.
@@ -859,6 +1093,9 @@ for (const scenario of [
                   return;
                 }
 
+                repository.completeCareSyncEvidence = async () => {
+                  throw new Error("Disabled feature must not access receipt completion");
+                };
                 const originalAppend =
                   GlobalTimelineRepository.prototype.append;
 
@@ -890,6 +1127,17 @@ for (const scenario of [
                 assert.equal(recorded.filter(e =>
                   e.type === "six_week_followup.task_completed"
                 ).length, 1);
+                const taskEvent = recorded.find(
+                  e => e.eventId === "synthetic-task-1"
+                );
+                assert(taskEvent);
+                assert.equal((await table.getEntity<{ careSyncStatus?: string }>(
+                  visitorId, "1000__task-01-outcome"
+                )).careSyncStatus, undefined);
+                assert.equal(
+                  await new SixWeekFollowupEventsRepository(table).inspectCareSyncEvidence(taskEvent),
+                  "review_required"
+                );
 
                 // The Care event exists, but the injected
                 // failure prevented subsequent synchronization.
@@ -909,6 +1157,7 @@ for (const scenario of [
                 if (retry.accepted) {
                   assert.equal(retry.created, false);
                 }
+                assert.equal(await repository.inspectCareSyncEvidence(taskEvent), "review_required");
 
                 const profile =
                   await getFormationProfileByVisitorId(
@@ -955,6 +1204,30 @@ for (const scenario of [
                 }
 
                 assert.equal(after.length, 1);
+                const careKey = `${taskStamp}__synthetic-task-1:care-contact`;
+                await care.deleteEntity(visitorId, careKey);
+                const pastor = {
+                  verifiedStaffId: "synthetic-pastor", role: "pastor" as const,
+                  active: true, ledMinistryAreaIds: [], assignedVisitorIds: []
+                };
+                const expected = {
+                  tasks: [{
+                    weekNumber: 1, status: "review_required",
+                    receipt: "missing", reviewRequired: true
+                  }]
+                };
+                await assert.rejects(
+                  readSixWeekCareRecoveryStatus(visitorId, pastor, repository),
+                  /status is disabled/
+                );
+                process.env.FEATURE_SIX_WEEK_CARE_RECOVERY_STATUS = "true";
+                assert.deepEqual(await readSixWeekCareRecoveryStatus(visitorId, pastor, repository), expected);
+                assert.deepEqual(await readSixWeekCareRecoveryStatus(visitorId, pastor, repository), expected);
+                await assert.rejects(care.getEntity(visitorId, careKey),
+                  (error: { statusCode?: number }) => error.statusCode === 404);
+                assert.equal(projectSixWeekVisitorFollowup(
+                  await repository.listByVisitor(visitorId)
+                )?.tasks[0].status, "completed");
               } finally {
                 await profiles.deleteTable();
               }
@@ -1239,6 +1512,11 @@ for (const scenario of [
         delete process.env.HOPE_PERMANENT_VISITOR_CONSENT_CUTOVER;
       } else {
         process.env.HOPE_PERMANENT_VISITOR_CONSENT_CUTOVER = savedCutover;
+      }
+      if (savedRecoveryFlag === undefined) {
+        delete process.env.FEATURE_SIX_WEEK_CARE_RECOVERY_STATUS;
+      } else {
+        process.env.FEATURE_SIX_WEEK_CARE_RECOVERY_STATUS = savedRecoveryFlag;
       }
     }
   });

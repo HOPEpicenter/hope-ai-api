@@ -9,6 +9,7 @@ export type FeatureFlags = {
   ministryEmailEventWebhook: boolean;
   staffInvitations: boolean;
   sixWeekScriptGuidance: boolean;
+  sixWeekCareRecoveryStatus: boolean;
 };
 
 export function getFeatureFlags(): FeatureFlags {
@@ -31,6 +32,8 @@ export function getFeatureFlags(): FeatureFlags {
       String(process.env.FEATURE_STAFF_INVITATIONS ?? "").trim().toLowerCase() === "true",
     sixWeekScriptGuidance:
       String(process.env.FEATURE_SIX_WEEK_SCRIPT_GUIDANCE ?? "").trim().toLowerCase() === "true",
+    sixWeekCareRecoveryStatus:
+      String(process.env.FEATURE_SIX_WEEK_CARE_RECOVERY_STATUS ?? "").trim().toLowerCase() === "true",
   };
 }
 

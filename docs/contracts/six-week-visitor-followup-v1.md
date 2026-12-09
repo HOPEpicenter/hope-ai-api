@@ -98,6 +98,26 @@ synchronization failed, the endpoint responds with status 503 and
 permission to retry contact. A safe trusted recovery operation remains
 unavailable; completed-task retries still return a conflict.
 
+When `FEATURE_SIX_WEEK_CARE_RECOVERY_STATUS` is enabled, new completed contact
+tasks carry a synchronization status in the original task row, committed
+with the task. Successful synchronization records completion conditionally
+on that row. Skipped and no-contact tasks do not require receipts. With the
+feature disabled, receipt persistence and verification are not performed.
+A pending status, or an older task
+without status, requires review and does not establish permission to recreate
+Care information. A process interruption or lost acknowledgement may leave a
+pending status even when some or all Care writes succeeded.
+
+The default-off `FEATURE_SIX_WEEK_CARE_RECOVERY_STATUS` enables
+`GET /api/visitors/{visitorId}/six-week-followup?careSyncRecovery=true` only
+when trusted ministry authorization is enabled and verifies an active Pastor.
+This historical status-only view does not depend on current ownership or
+consent and does not return task narratives or contact details. Its per-week
+receipt distinguishes `pending`, `complete`, `missing`, and `unverified`.
+Every entry requires review: a `complete` receipt records the prior writer's
+acknowledgement, not proof that Care records and projections still exist or
+are unrestricted. A `pending` status is not permission to retry contact.
+
 ## Approved Historical Recovery Policy
 
 Historical reconciliation is distinct from new ministry contact. A verified
@@ -111,6 +131,18 @@ The approved policy is not yet implemented as a trusted recovery operation.
 The existing repair path cannot establish whether a missing Care record was
 deleted or is subject to a retention restriction. Recovery remains unavailable
 until those restrictions can be verified without resurrecting protected data.
+The existing untrusted legacy retry behavior is not this approved recovery
+operation and does not provide that privacy or Pastor-only guarantee when the
+feature is disabled.
+
+For the approved controlled release, enable
+`FEATURE_SIX_WEEK_CARE_RECOVERY_STATUS` consistently on all backend workers,
+alongside the trusted ministry authorization configuration. Historical contact
+task retries and historical Care outcome confirmations return a
+review-required conflict without writing Care events or changing task history.
+First-time task completion and its normal Care synchronization remain available
+under their existing authorization and consent gates. This hold does not
+reconstruct, verify, or authorize recreation of missing historical Care data.
 
 ## Projection Rules
 

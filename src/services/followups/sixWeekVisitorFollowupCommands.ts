@@ -1,4 +1,5 @@
 import { contactWriterHoldEnabled, CONTACT_WRITER_HOLD_MESSAGE } from "./permanentVisitorContactWriterHold";
+import { getFeatureFlags } from "../../config/featureFlags";
 import {
   readLatestRegistrationConsent,
   registrationConsentAuthorityEnabled,
@@ -52,7 +53,7 @@ type FollowupRepository = Pick<
   "append" | "listByVisitor"
 > & Partial<Pick<
   SixWeekFollowupEventsRepository,
-  "startConsentProtectedPlan" | "assignConsentProtectedOwner" | "recordConsentProtectedTaskOutcome" | "resumeConsentProtectedPlan"
+  "startConsentProtectedPlan" | "assignConsentProtectedOwner" | "recordConsentProtectedTaskOutcome" | "resumeConsentProtectedPlan" | "completeCareSyncEvidence"
 >>;
 
 type StaffIdentity = {
@@ -230,6 +231,27 @@ function commandFailure(
   error: string
 ): SixWeekFollowupCommandFailure {
   return { accepted: false, status, error };
+}
+
+async function syncTaskAndRecordEvidence(
+  event: SixWeekFollowupEvent,
+  repository: FollowupRepository,
+  dependencies: SixWeekFollowupCommandDependencies,
+  newlyRecorded: boolean
+): Promise<void> {
+  const result = await syncSixWeekTaskToCare(event, {
+    recordCareEvent: dependencies.recordCareEvent
+  });
+  if (!getFeatureFlags().sixWeekCareRecoveryStatus || result.outcomeRequired ||
+      event.type !== "six_week_followup.task_completed" ||
+      event.data.contactMethod === "none") return;
+  if (!repository.completeCareSyncEvidence) {
+    throw new Error("Care synchronization evidence is unavailable");
+  }
+  const evidence = await repository.completeCareSyncEvidence(event);
+  if (newlyRecorded && evidence === "not_recorded") {
+    throw new Error("Care synchronization evidence is missing");
+  }
 }
 
 /**
@@ -862,6 +884,12 @@ export async function recordSixWeekTaskOutcome(
       return commandFailure(403, "Only the assigned follow-up owner may perform this action");
     }
     if (existing.lastEventId !== input.expectedLastEventId) {
+      const recordedTask = existing.tasks.find(item => item.weekNumber === input.weekNumber);
+      if (getFeatureFlags().sixWeekCareRecoveryStatus &&
+          recordedTask?.status === "completed" &&
+          recordedTask.contactMethod !== "none") {
+        return commandFailure(409, "Historical Care synchronization requires review");
+      }
       return commandFailure(409, "Follow-up plan or consent changed");
     }
     if (!contactWriterHoldEnabled() ||
@@ -881,8 +909,10 @@ export async function recordSixWeekTaskOutcome(
     item => item.weekNumber === input.weekNumber
   );
 
+  const careRecoveryEnabled = getFeatureFlags().sixWeekCareRecoveryStatus;
   const historicalRetry =
-    contactWriterHoldEnabled() &&
+    (contactWriterHoldEnabled() ||
+      (careRecoveryEnabled && task?.status === "completed" && task.contactMethod !== "none")) &&
     (task?.status === "completed" || task?.status === "skipped");
 
   if (!historicalRetry && existing.status === "paused") {
@@ -895,6 +925,10 @@ export async function recordSixWeekTaskOutcome(
 
   if (!task) return commandFailure(404, "Follow-up task not found");
   if (task.status === "completed" || task.status === "skipped") {
+    if (careRecoveryEnabled && task.status === "completed" &&
+        task.contactMethod !== "none") {
+      return commandFailure(409, "Historical Care synchronization requires review");
+    }
     if (trusted !== undefined) {
       return commandFailure(409, "Task is no longer actionable; refresh the plan");
     }
@@ -919,9 +953,7 @@ export async function recordSixWeekTaskOutcome(
       }
 
       try {
-        await syncSixWeekTaskToCare(storedTaskEvent, {
-          recordCareEvent: dependencies.recordCareEvent
-        });
+        await syncTaskAndRecordEvidence(storedTaskEvent, repository, dependencies, false);
       } catch {
         return commandFailure(
           503, "Task recorded; Care synchronization pending"
@@ -939,9 +971,7 @@ export async function recordSixWeekTaskOutcome(
     }
 
     if (storedTaskEvent) {
-      await syncSixWeekTaskToCare(storedTaskEvent, {
-        recordCareEvent: dependencies.recordCareEvent
-      });
+      await syncTaskAndRecordEvidence(storedTaskEvent, repository, dependencies, false);
     }
 
     return {
@@ -1035,9 +1065,7 @@ export async function recordSixWeekTaskOutcome(
     }
 
     try {
-      await syncSixWeekTaskToCare(event, {
-        recordCareEvent: dependencies.recordCareEvent
-      });
+      await syncTaskAndRecordEvidence(event, repository, dependencies, true);
     } catch {
       return trusted !== undefined
         ? {
@@ -1082,10 +1110,16 @@ export async function recordSixWeekTaskOutcome(
           Number(item.data.weekNumber) === input.weekNumber
       );
 
+  if (!storedTaskEvent && !result.created && careRecoveryEnabled) {
+    return commandFailure(503, "Recorded task outcome could not be verified");
+  }
   if (storedTaskEvent) {
-    await syncSixWeekTaskToCare(storedTaskEvent, {
-      recordCareEvent: dependencies.recordCareEvent
-    });
+    if (!result.created && careRecoveryEnabled &&
+        storedTaskEvent.type === "six_week_followup.task_completed" &&
+        storedTaskEvent.data.contactMethod !== "none") {
+      return commandFailure(409, "Historical Care synchronization requires review");
+    }
+    await syncTaskAndRecordEvidence(storedTaskEvent, repository, dependencies, result.created);
   }
 
   return result;
@@ -1154,6 +1188,9 @@ export async function confirmHistoricalSixWeekCareOutcome(
   }
   if (taskEvent.data.contactMethod === "none") {
     return commandFailure(409, "Week 6 has no verified care contact");
+  }
+  if (getFeatureFlags().sixWeekCareRecoveryStatus) {
+    return commandFailure(409, "Historical Care synchronization requires review");
   }
 
   const existingConfirmation = events.find(

@@ -11,6 +11,8 @@ import { requireApiKey } from "../../shared/auth/requireApiKey";
 import { EngagementRepository } from "../../storage/engagementRepository";
 import { EngagementSummaryRepository } from "../../storage/engagementSummaryRepository";
 import { holdAlternateCareOwnership } from "../../services/authorization/holdAlternateCareOwnership";
+import { authorizeTrustedNextStep } from "../../services/authorization/formationMutationActor";
+import { requireRegistrationEventContactPermission } from "../../services/followups/requireRegistrationEventContactPermission";
 
 export const engagementsRouter = Router();
 
@@ -28,6 +30,13 @@ engagementsRouter.post("/engagements", async (req, res) => {
     const { id, visitorId, type, channel, notes, occurredAt } = req.body ?? {};
     const ownershipHold = holdAlternateCareOwnership(type);
     if (ownershipHold) return res.status(ownershipHold.status).set("cache-control", "no-store").json(ownershipHold.body);
+
+    const trustedNextStep = await authorizeTrustedNextStep(req, type, req.body?.source?.actorId);
+    if (trustedNextStep && !trustedNextStep.ok) return res.status(trustedNextStep.status).json(trustedNextStep.body);
+    if (trustedNextStep) {
+      const failure = await requireRegistrationEventContactPermission(visitorId, type, req.body?.data);
+      if (failure) return res.status(failure.status).json({ ok: false, error: failure.error });
+    }
 
     if (!visitorId || typeof visitorId !== "string") {
       return res.status(400).json({ ok: false, error: "visitorId is required" });

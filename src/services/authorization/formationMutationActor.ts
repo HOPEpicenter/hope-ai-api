@@ -2,6 +2,9 @@ import {
   readCanonicalStaffIdentity,
   readMutationActorStaffIdentity
 } from "../staff/readCanonicalStaffDirectory";
+import { getEntraSixWeekQueueAuthorizationConfiguration } from "../../config/entraSixWeekQueueAuthorization";
+import { requireAuthenticatedMinistryActor } from "../../functions/_shared/authenticatedMinistryActor";
+import type { ResolveTrustedMinistryAuthorizationContextDependencies } from "./resolveTrustedMinistryAuthorizationContext";
 
 type StaffMutationActor = {
   staffId?: string | null;
@@ -50,7 +53,7 @@ export type FormationMutationActorAuthorization =
     }
   | {
       ok: false;
-      status: 400 | 401 | 403;
+      status: 400 | 401 | 403 | 503;
       body: Record<string, unknown>;
     };
 
@@ -139,6 +142,47 @@ export async function resolveFormationMutationActorAuthorization(
     ok: true,
     actorId: trustedActorId
   };
+}
+
+export async function authorizeTrustedNextStep(
+  req: any,
+  typeInput: unknown,
+  payloadActorId: unknown,
+  identity: ResolveTrustedMinistryAuthorizationContextDependencies = {},
+  authorizeActor: typeof resolveFormationMutationActorAuthorization = resolveFormationMutationActorAuthorization
+): Promise<FormationMutationActorAuthorization | null> {
+  const type = normalizeText(typeInput);
+  if (type !== "NEXT_STEP_SELECTED" && type !== "NEXT_STEP_COMPLETED") return null;
+
+  let configuration;
+  try {
+    configuration = getEntraSixWeekQueueAuthorizationConfiguration();
+  } catch (error) {
+    console.error("Next-step authorization configuration unavailable", error);
+    return { ok: false, status: 503, body: { ok: false, error: "Ministry authorization unavailable" } };
+  }
+  if (!configuration) return null;
+
+  const verified = await requireAuthenticatedMinistryActor(req, configuration, identity);
+  if (!verified.ok) {
+    return { ok: false, status: verified.status === 401 ? 401 : 403, body: verified.body };
+  }
+  if (verified.actor.role !== "pastor") {
+    return { ok: false, status: 403, body: { ok: false, error: "Unauthorized" } };
+  }
+
+  let actor: FormationMutationActorAuthorization;
+  try {
+    actor = await authorizeActor(req, typeInput, payloadActorId);
+  } catch (error) {
+    console.error("Next-step canonical actor authorization unavailable", error);
+    return { ok: false, status: 503, body: { ok: false, error: "Ministry authorization unavailable" } };
+  }
+  if (!actor.ok) return actor;
+  if (!actor.actorId || actor.actorId !== verified.actor.verifiedStaffId) {
+    return { ok: false, status: 403, body: { ok: false, error: "Unauthorized" } };
+  }
+  return actor;
 }
 
 export async function requireActiveFormationMutationActor(

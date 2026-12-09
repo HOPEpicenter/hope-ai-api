@@ -741,7 +741,8 @@ export function createPermanentVisitorConsentRepository(
   async function appendStaffPlanMutation(
     event: SixWeekFollowupEvent,
     mode: "owner_assignment" | "task_outcome" | "resume",
-    expectedLastEventId?: string
+    expectedLastEventId?: string,
+    expectedConsentRevision?: number
   ): Promise<"claimed" | "conflict" | "blocked" | "unavailable"> {
     try {
       if (!sharedSixWeek ||
@@ -805,6 +806,8 @@ export function createPermanentVisitorConsentRepository(
 
       if (!current) return "unavailable";
       if (!contactPermitted(current.state)) return "blocked";
+      if (expectedConsentRevision !== undefined &&
+          current.state.revision !== expectedConsentRevision) return "conflict";
 
       type EventEntity = ReturnType<typeof toSixWeekFollowupEventEntity>;
 
@@ -918,10 +921,11 @@ export function createPermanentVisitorConsentRepository(
 
   async function appendStaffTaskOutcome(
     event: SixWeekFollowupEvent,
-    expectedLastEventId?: string
+    expectedLastEventId?: string,
+    expectedConsentRevision?: number
   ): Promise<"recorded" | "conflict" | "blocked" | "unavailable"> {
     const result = await appendStaffPlanMutation(
-      event, "task_outcome", expectedLastEventId
+      event, "task_outcome", expectedLastEventId, expectedConsentRevision
     );
 
     return result === "claimed" ? "recorded" : result;

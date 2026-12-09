@@ -1,5 +1,8 @@
 import { Router } from "express";
 import { holdAlternateCareOwnership } from "../../services/authorization/holdAlternateCareOwnership";
+import { authorizeCompositePersonRead } from "../../functions/_shared/authorizeCompositePersonRead";
+import { authorizeTrustedNextStep } from "../../services/authorization/formationMutationActor";
+import { requireRegistrationEventContactPermission } from "../../services/followups/requireRegistrationEventContactPermission";
 import { requireApiKey } from "../../shared/auth/requireApiKey";
 import { FormationEventRepository } from "../../storage/formationEventRepository";
 import { recordFormationEvent } from "../../domain/formation/recordFormationEvent";
@@ -59,6 +62,17 @@ formationEventsRouter.post("/formation/events", async (req, res) => {
   const body = req.body || {};
   const ownershipHold = holdAlternateCareOwnership(body.type);
   if (ownershipHold) return res.status(ownershipHold.status).set("cache-control", "no-store").json(ownershipHold.body);
+
+  const trustedNextStep = await authorizeTrustedNextStep(req, body.type, body?.source?.actorId);
+  if (trustedNextStep && !trustedNextStep.ok) {
+    return res.status(trustedNextStep.status).json(trustedNextStep.body);
+  }
+  if (trustedNextStep) {
+    const consentFailure = await requireRegistrationEventContactPermission(body.visitorId, body.type, body.data);
+    if (consentFailure) {
+      return res.status(consentFailure.status).json({ ok: false, error: consentFailure.error });
+    }
+  }
 
   // Backward-compatible + strict-for-v1:
   // - legacy clients can keep sending { id, visitorId, type, occurredAt, metadata }
@@ -198,6 +212,9 @@ formationEventsRouter.post("/formation/events", async (req, res) => {
 formationEventsRouter.get("/visitors/:id/formation/events", async (req, res) => {
   try {
     const visitorId = String(req.params.id || "").trim();
+
+    const authority = await authorizeCompositePersonRead(req);
+    if (!authority.ok) return res.status(authority.status).json(authority.body);
 
     const storageConnectionString = process.env.STORAGE_CONNECTION_STRING;
     if (!storageConnectionString) {

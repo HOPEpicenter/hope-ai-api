@@ -2,8 +2,9 @@ import type { NextFunction, Request, Response } from "express";
 import { readCanonicalJourneyNarrative } from "../../services/journey/readCanonicalJourneyNarrative";
 import { getFormationProfilesTableClient } from "../../storage/formation/formationTables";
 import { getFormationProfile } from "../../storage/formation/formationProfilesRepo";
+import { authorizeCompositePersonRead, type CompositePersonReadDependencies } from "../../functions/_shared/authorizeCompositePersonRead";
 
-export function createGetVisitorJourneyAdapter() {
+export function createGetVisitorJourneyAdapter(dependencies: CompositePersonReadDependencies = {}) {
   return async function getVisitorJourney(req: Request, res: Response, next: NextFunction) {
     try {
       const visitorIdRaw = req.params.id;
@@ -15,6 +16,9 @@ export function createGetVisitorJourneyAdapter() {
           error: "visitorId is required"
         });
       }
+
+      const authority = await authorizeCompositePersonRead(req, dependencies);
+      if (!authority.ok) return res.status(authority.status).json(authority.body);
 
       const storageConnectionString = process.env.STORAGE_CONNECTION_STRING;
       if (!storageConnectionString) {

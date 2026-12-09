@@ -27,7 +27,7 @@ import { createPermanentVisitorConsentRepository } from "../src/repositories/per
 import { getTableClient } from "../src/functions/_shared/tableClient";
 import { MinistryAreaEventsRepository } from "../src/repositories/ministryAreaEventsRepository";
 import { SixWeekFollowupEventsRepository } from "../src/repositories/sixWeekFollowupEventsRepository";
-import { assignSixWeekFollowupOwner, recordSixWeekTaskOutcome } from "../src/services/followups/sixWeekVisitorFollowupCommands";
+import { assignSixWeekFollowupOwner, recordSixWeekTaskOutcome, readSixWeekTaskCapability } from "../src/services/followups/sixWeekVisitorFollowupCommands";
 import {
   PUBLIC_VISITOR_SYSTEM_ORIGIN,
   projectSixWeekVisitorFollowup,
@@ -53,7 +53,8 @@ for (const scenario of [
   "task_resume_withdrawal_race",
   "task_withdrawal_race",
   "task_contact_recovery",
-  "task_contact_week_six"
+  "task_contact_week_six",
+  "trusted_care_sync_pending"
 ] as const) {
   test(`atomic Staff owner claim: ${scenario}`, async () => {
     const table = createIsolatedVisitorTestTable("VisitorFollowupEvents");
@@ -187,6 +188,130 @@ for (const scenario of [
           const persisted = await repository.listByVisitor(visitorId);
           assert.equal(projectSixWeekVisitorFollowup(persisted)?.responsibleMinistryAreaId, areaId);
           assert.equal(persisted.filter(event => event.type === "six_week_followup.owner_assigned").length, 3);
+
+          const staffActor = {
+            verifiedStaffId: nextStaffId, role: "staff" as const, active: true,
+            ledMinistryAreaIds: [], assignedVisitorIds: []
+          };
+          const taskDependencies = {
+            repository,
+            trustedMinistryActor: staffActor,
+            readActor: async (id: string) => ({ staffId: id, status: "active" as const, roleLabel: "Staff" }),
+            readRegistrationConsent: async () => {
+              const current = await authority.read(visitorId);
+              return current.status === "ready" && current.state.effective === "granted" && !current.state.pending
+                ? "granted" as const : "pending_verification" as const;
+            },
+            readConsentAuthority: (id: string) => authority.read(id),
+            now: () => "2026-11-24T14:00:00.000Z",
+            newEventId: () => "synthetic-scoped-task"
+          };
+          const capability = await readSixWeekTaskCapability(reassigned.plan, staffActor, taskDependencies);
+          assert(capability);
+          assert.deepEqual(capability.weekNumbers, [1, 2, 3, 4, 5, 6]);
+          assert.equal(capability.expectedConsentRevision, 1);
+          assert.equal(await readSixWeekTaskCapability(reassigned.plan, {
+            ...staffActor, verifiedStaffId: staffId
+          }, taskDependencies), null);
+          assert.equal(await readSixWeekTaskCapability(reassigned.plan, {
+            ...staffActor, role: "ministry_leader", ledMinistryAreaIds: ["other-area"]
+          }, taskDependencies), null);
+          for (const consent of ["declined", "pending_verification", "unknown", "not_initialized"] as const) {
+            assert.equal(await readSixWeekTaskCapability(reassigned.plan, staffActor, {
+              ...taskDependencies, readRegistrationConsent: async () => consent
+            }), null);
+          }
+          await assert.rejects(() => readSixWeekTaskCapability(reassigned.plan, staffActor, {
+            ...taskDependencies, readRegistrationConsent: async () => "unavailable"
+          }), /Task consent authority unavailable/);
+          assert.equal(await readSixWeekTaskCapability({ ...reassigned.plan, status: "cancelled" }, staffActor, taskDependencies), null);
+          assert.equal(await readSixWeekTaskCapability(reassigned.plan, staffActor, {
+            ...taskDependencies, repository: { listByVisitor: repository.listByVisitor.bind(repository), append: repository.append.bind(repository) }
+          }), null);
+          const taskInput = {
+            visitorId, actorId: nextStaffId, weekNumber: 1, disposition: "completed" as const,
+            contactMethod: "none" as const, outcome: "Synthetic task",
+            expectedLastEventId: capability.expectedLastEventId,
+            expectedConsentRevision: capability.expectedConsentRevision
+          };
+          assert.equal((await recordSixWeekTaskOutcome({
+            ...taskInput, expectedConsentRevision: 2
+          }, taskDependencies)).status, 409);
+          const completed = await recordSixWeekTaskOutcome(taskInput, taskDependencies);
+          assert(completed.accepted);
+          assert.equal((await recordSixWeekTaskOutcome({ ...taskInput, weekNumber: 2 }, taskDependencies)).status, 409);
+
+          const nextCapability = await readSixWeekTaskCapability(completed.plan, staffActor, taskDependencies);
+          assert(nextCapability);
+          assert.equal((await recordSixWeekTaskOutcome({
+            ...taskInput, ...nextCapability
+          }, taskDependencies)).status, 409);
+          const ownershipChanged = await assignSixWeekFollowupOwner({
+            visitorId, actorId: leaderId, ownerStaffId: staffId,
+            expectedLastEventId: completed.plan.lastEventId
+          }, {
+            repository,
+            trustedMinistryActor: { verifiedStaffId: leaderId, role: "ministry_leader", active: true,
+              ledMinistryAreaIds: [areaId], assignedVisitorIds: [] },
+            readActor: async id => ({ staffId: id, status: "active", roleLabel: "Ministry Leader" }),
+            readAssignee: async id => ({ staffId: id, status: "active", ministryAreaId: areaId }),
+            readMinistryAreas: async () => roster,
+            now: () => "2026-11-24T15:00:00.000Z", newEventId: () => "synthetic-reassignment"
+          });
+          assert(ownershipChanged.accepted);
+          assert.equal((await recordSixWeekTaskOutcome({
+            ...taskInput, weekNumber: 2, ...nextCapability
+          }, taskDependencies)).accepted, false);
+
+          const newActor = { ...staffActor, verifiedStaffId: staffId };
+          const currentCapability = await readSixWeekTaskCapability(ownershipChanged.plan, newActor, taskDependencies);
+          assert(currentCapability);
+          assert.equal((await authority.apply(visitorId, {
+            kind: "public_request", expectedRevision: 1,
+            requestId: "synthetic-withdrawal", requestedConsent: false
+          })).status, "committed");
+          assert.equal((await recordSixWeekTaskOutcome({
+            ...taskInput, actorId: staffId, weekNumber: 2, ...currentCapability
+          }, { ...taskDependencies, trustedMinistryActor: newActor })).accepted, false);
+          assert.equal(await readSixWeekTaskCapability(ownershipChanged.plan, newActor, {
+            ...taskDependencies, trustedMinistryActor: newActor
+          }), null);
+        } else if (scenario === "trusted_care_sync_pending") {
+          const actorId = "synthetic-staff-a";
+          const claimed = await claim(actorId);
+          assert(claimed.accepted);
+          const actor = {
+            verifiedStaffId: actorId, role: "staff" as const, active: true,
+            ledMinistryAreaIds: [], assignedVisitorIds: []
+          };
+          const dependencies = {
+            repository,
+            trustedMinistryActor: actor,
+            readActor: async (id: string) => ({ staffId: id, status: "active" as const, roleLabel: "Staff" }),
+            readRegistrationConsent: async () => "granted" as const,
+            readConsentAuthority: (id: string) => authority.read(id),
+            now: () => "2026-11-24T14:00:00.000Z",
+            newEventId: () => "synthetic-pending-task",
+            recordCareEvent: async () => { throw new Error("Synthetic Care outage"); }
+          };
+          const capability = await readSixWeekTaskCapability(claimed.plan, actor, dependencies);
+          assert(capability);
+          const input = {
+            visitorId, actorId, weekNumber: 1, disposition: "completed" as const,
+            contactMethod: "call" as const, outcome: "Synthetic outcome",
+            expectedLastEventId: capability.expectedLastEventId,
+            expectedConsentRevision: capability.expectedConsentRevision
+          };
+          const result = await recordSixWeekTaskOutcome(input, dependencies);
+          assert.equal(result.accepted, false);
+          if (result.accepted) throw new Error("Expected synchronization failure");
+          assert.equal(result.status, 503);
+          assert.equal(result.taskCommitted, true);
+          assert.equal(result.careSynchronizationPending, true);
+          const persisted = await repository.listByVisitor(visitorId);
+          assert.equal(persisted.filter(event => event.eventId === "synthetic-pending-task").length, 1);
+          assert.equal(projectSixWeekVisitorFollowup(persisted)?.tasks[0].status, "completed");
+          assert.equal((await recordSixWeekTaskOutcome(input, dependencies)).status, 409);
         } else if (scenario === "authorized_claim") {
           const inactive = await claim("synthetic-inactive", false);
           assert.equal(inactive.accepted, false);

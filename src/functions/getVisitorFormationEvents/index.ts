@@ -1,4 +1,5 @@
 import { requireApiKeyForFunction } from "../_shared/apiKey";
+import { authorizeCompositePersonRead, type CompositePersonReadDependencies } from "../_shared/authorizeCompositePersonRead";
 import {
   ensureTable,
   getFormationEventsTableClient,
@@ -17,7 +18,7 @@ function parseLimit(val: unknown, fallback = 50): number {
   return Math.max(1, Math.min(Math.trunc(n), 200));
 }
 
-export async function getVisitorFormationEvents(context: any, req: any): Promise<void> {
+export async function getVisitorFormationEvents(context: any, req: any, dependencies: CompositePersonReadDependencies = {}): Promise<void> {
   try {
     const auth = requireApiKeyForFunction(req);
     if (!auth.ok) {
@@ -36,6 +37,12 @@ export async function getVisitorFormationEvents(context: any, req: any): Promise
         headers: { "content-type": "application/json; charset=utf-8" },
         body: { ok: false, error: "visitorId is required" }
       };
+      return;
+    }
+
+    const authority = await authorizeCompositePersonRead(req, dependencies);
+    if (!authority.ok) {
+      context.res = { status: authority.status, body: authority.body };
       return;
     }
 

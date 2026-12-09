@@ -1,4 +1,5 @@
 import { requireApiKeyForFunction } from "../_shared/apiKey";
+import { authorizeCompositePersonRead, type CompositePersonReadDependencies } from "../_shared/authorizeCompositePersonRead";
 import { getFeatureFlags } from "../../config/featureFlags";
 import { getVisitorById } from "../_shared/visitorsRepository";
 import { isSyntheticVisitorRecord } from "../../services/visitors/isSyntheticVisitorRecord";
@@ -14,7 +15,8 @@ import {
 
 export async function getActivityIntelligence(
   context: any,
-  req: any
+  req: any,
+  dependencies: CompositePersonReadDependencies = {}
 ): Promise<void> {
   const requestId = getRequestId(req);
 
@@ -26,6 +28,12 @@ export async function getActivityIntelligence(
         headers: { "content-type": "application/json; charset=utf-8" },
         body: auth.body
       };
+      return;
+    }
+
+    const authority = await authorizeCompositePersonRead(req, dependencies);
+    if (!authority.ok) {
+      context.res = { status: authority.status, body: authority.body };
       return;
     }
 

@@ -18,3 +18,25 @@ verification is required before relying on them.
 
 The regression fixture is entirely fictional. This foundation provides no
 participant, assessment, promotion, or storage functionality.
+
+## Creation Pathway adapter
+
+`adaptCreationPathwayCatalog` accepts the private catalog's UTF-8 bytes and
+an independently trusted SHA-256 digest. It rejects a checksum mismatch,
+malformed or unsupported input, non-draft status, invalid source references,
+and missing or inconsistent Week 42 approval provenance. The digest must come
+from a trusted source separate from the catalog; a digest supplied by an
+untrusted catalog provider does not establish provenance.
+
+The adapter passes a projection through the generic validator and returns the
+validated catalog along with an immutable, complete source representation.
+The source retains archive and document hashes, stage themes, policy and
+module editorial statuses, and the original editorial review and approval
+reference. An `owner_approved` review maps to `recorded_approved`; this records
+the source's claim and does not establish publication approval. Source hashes
+and approvals still require independent verification.
+
+The adapter does not load or bundle the private file, provide storage, expose
+an endpoint, or authorize callers. Both returned representations can contain
+private curriculum content and require an independently enforced private
+access boundary. The original source bytes are not modified.

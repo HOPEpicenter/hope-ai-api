@@ -1,0 +1,259 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { before, test } from "node:test";
+import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT, type JWTVerifyGetKey } from "jose";
+import type { CanonicalStaffIdentity } from "../../src/domain/staff/projectStaffDirectory";
+import type { EntraStaffTokenVerificationConfiguration } from "../../src/services/authorization/verifyEntraStaffAccessToken";
+import {
+  createPrivateCurriculumReadService,
+  PrivateCurriculumError,
+  type PrivateCurriculumReadConfiguration
+} from "../../src/services/curriculum/privateCurriculumReadService";
+import { fixture } from "./syntheticCreationPathway";
+
+const TENANT = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const OBJECT = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+const OTHER_OBJECT = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+const CLIENT = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+const OTHER_CLIENT = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+const ADMIN = "fictional-administrator";
+const AUDIENCE = "api://fictional-backend";
+const PRIVATE_SENTINEL = "fictional-sensitive-provider-detail";
+let signingKey: CryptoKey;
+let signingKeyResolver: JWTVerifyGetKey;
+let validToken: string;
+
+function staff(overrides: Partial<CanonicalStaffIdentity> = {}): CanonicalStaffIdentity {
+  return {
+    staffId: ADMIN,
+    displayName: "Fictional Staff",
+    roleLabel: "Staff",
+    status: "active",
+    createdAt: null,
+    updatedAt: null,
+    lastEventId: null,
+    entraTenantId: TENANT,
+    entraObjectId: OBJECT,
+    email: null,
+    phone: null,
+    ministryAreaId: null,
+    ...overrides
+  };
+}
+
+function verification(): EntraStaffTokenVerificationConfiguration {
+  return {
+    tenantId: TENANT,
+    audience: AUDIENCE,
+    requiredPermissions: { scopes: ["staff.access"], roles: ["test.role"] },
+    allowedClientApplicationIds: [CLIENT]
+  };
+}
+
+async function token(options: { client?: string; scope?: string; roles?: string[]; expiration?: number } = {}): Promise<string> {
+  const now = Math.floor(Date.now() / 1000);
+  return new SignJWT({
+    ver: "2.0",
+    tid: TENANT,
+    oid: OBJECT,
+    azp: options.client ?? CLIENT,
+    scp: options.scope ?? "staff.access",
+    roles: options.roles ?? []
+  })
+    .setProtectedHeader({ alg: "RS256", kid: "fictional-test-key" })
+    .setIssuer(`https://login.microsoftonline.com/${TENANT}/v2.0`)
+    .setAudience(AUDIENCE)
+    .setIssuedAt(now)
+    .setExpirationTime(options.expiration ?? now + 3600)
+    .sign(signingKey);
+}
+
+before(async () => {
+  const keys = await generateKeyPair("RS256");
+  signingKey = keys.privateKey;
+  const publicJwk = await exportJWK(keys.publicKey);
+  publicJwk.kid = "fictional-test-key";
+  publicJwk.alg = "RS256";
+  publicJwk.use = "sig";
+  const keySet = createLocalJWKSet({ keys: [publicJwk] });
+  signingKeyResolver = (header, jwt) => keySet(header, jwt);
+  validToken = await token();
+});
+
+function setup() {
+  const original = fixture();
+  const bytes = Buffer.from(JSON.stringify(original), "utf8");
+  const trustedSha256 = createHash("sha256").update(bytes).digest("hex");
+  const state = {
+    reads: 0,
+    bytes,
+    error: false,
+    directory: [staff()],
+    canonical: staff() as CanonicalStaffIdentity | null
+  };
+  const configuration: PrivateCurriculumReadConfiguration = {
+    reader: {
+      async read() {
+        state.reads++;
+        if (state.error) throw new Error(PRIVATE_SENTINEL);
+        return Buffer.from(state.bytes);
+      }
+    },
+    trustedSha256,
+    administratorAuthorization: {
+      enforcementEnabled: true,
+      verificationConfiguration: verification(),
+      administratorStaffIds: [ADMIN]
+    },
+    authorizationDependencies: {
+      resolveSigningKey: signingKeyResolver,
+      readStaffDirectory: async () => state.directory,
+      readCanonicalStaffIdentity: async () => state.canonical
+    }
+  };
+  return { original, bytes, state, configuration };
+}
+
+function hasCode(code: string) {
+  return (error: unknown): boolean => {
+    assert.ok(error instanceof PrivateCurriculumError);
+    assert.equal(error.code, code);
+    assert.equal(error.message, code);
+    assert.doesNotMatch(error.stack ?? "", new RegExp(PRIVATE_SENTINEL));
+    return true;
+  };
+}
+
+test("authorized administrators can read the complete catalog and every week", async () => {
+  const { original, state, configuration } = setup();
+  const service = createPrivateCurriculumReadService(configuration);
+  const catalog = await service.readCatalog(validToken);
+  assert.deepEqual(catalog.source, original);
+  assert.equal(catalog.catalog.publicationStatus, "draft_not_published");
+  assert.equal(catalog.catalog.modules.length, 52);
+  assert.ok(Object.isFrozen(catalog.source));
+  for (let week = 1; week <= 52; week++) {
+    const result = await service.readWeek(validToken, week);
+    assert.equal(result.module.week, week);
+    assert.deepEqual(result.sourceModule, original.modules[week - 1]);
+    assert.equal(result.publicationStatus, "draft_not_published");
+    assert.equal(result.editorialReview.length, week === 42 ? 1 : 0);
+    if (week === 42) assert.deepEqual(result.editorialReview[0], original.editorialReview[0]);
+    assert.ok(Object.isFrozen(result));
+    assert.ok(Object.isFrozen(result.editorialReview));
+  }
+  assert.equal(state.reads, 53);
+});
+
+test("denies missing, invalid, wrong-client and role-only credentials before retrieval", async () => {
+  const { state, configuration } = setup();
+  const service = createPrivateCurriculumReadService(configuration);
+  for (const candidate of ["", "not-a-token", await token({ client: OTHER_CLIENT }),
+    await token({ scope: "", roles: ["test.role"] }), await token({ expiration: 1 })]) {
+    await assert.rejects(service.readCatalog(candidate), hasCode("ACCESS_DENIED"));
+  }
+  await assert.rejects(service.readWeek("not-a-token", 0), hasCode("ACCESS_DENIED"));
+  assert.equal(state.reads, 0);
+});
+
+test("denies non-administrators, inactive, unlinked, ambiguous and rebound staff", async () => {
+  const scenarios: Array<(value: ReturnType<typeof setup>) => PrivateCurriculumReadConfiguration> = [
+    value => ({
+      ...value.configuration,
+      administratorAuthorization: { ...value.configuration.administratorAuthorization, administratorStaffIds: ["someone-else"] }
+    }),
+    value => { value.state.directory = [staff({ status: "inactive" })]; return value.configuration; },
+    value => { value.state.canonical = staff({ status: "inactive" }); return value.configuration; },
+    value => { value.state.directory = []; return value.configuration; },
+    value => { value.state.directory = [staff(), staff({ staffId: "duplicate" })]; return value.configuration; },
+    value => { value.state.canonical = staff({ entraObjectId: OTHER_OBJECT }); return value.configuration; }
+  ];
+  for (const scenario of scenarios) {
+    const value = setup();
+    const service = createPrivateCurriculumReadService(scenario(value));
+    await assert.rejects(service.readCatalog(validToken), hasCode("ACCESS_DENIED"));
+    assert.equal(value.state.reads, 0);
+  }
+});
+
+test("requires enabled trusted administrator, delegated scope, clients, reader and checksum", () => {
+  const { configuration } = setup();
+  const admin = configuration.administratorAuthorization;
+  const verify = verification();
+  const variants: PrivateCurriculumReadConfiguration[] = [
+    { ...configuration, administratorAuthorization: {} },
+    { ...configuration, administratorAuthorization: { ...admin, enforcementEnabled: false } },
+    { ...configuration, administratorAuthorization: { ...admin, administratorStaffIds: [] } },
+    { ...configuration, administratorAuthorization: { ...admin, verificationConfiguration: { ...verify, requiredPermissions: { roles: ["test.role"] } } } },
+    { ...configuration, administratorAuthorization: { ...admin, verificationConfiguration: { ...verify, allowedClientApplicationIds: [] } } },
+    { ...configuration, administratorAuthorization: { ...admin, verificationConfiguration: { ...verify, audience: `api://${CLIENT}` } } },
+    { ...configuration, administratorAuthorization: { ...admin, verificationConfiguration: { ...verify, tenantId: "" } } },
+    { ...configuration, administratorAuthorization: { ...admin, verificationConfiguration: { ...verify, audience: " " } } },
+    { ...configuration, trustedSha256: "invalid" }
+  ];
+  const missingReader = { ...configuration };
+  Reflect.set(missingReader, "reader", undefined);
+  const missingDigest = { ...configuration };
+  Reflect.set(missingDigest, "trustedSha256", undefined);
+  variants.push(missingReader, missingDigest);
+  for (const variant of variants) {
+    assert.throws(() => createPrivateCurriculumReadService(variant), hasCode("CONFIGURATION_INVALID"));
+  }
+});
+
+test("sanitizes unexpected authorization failures before retrieval", async () => {
+  const { state, configuration } = setup();
+  const canonical = staff();
+  Object.defineProperty(canonical, "entraTenantId", {
+    get() { throw new Error(PRIVATE_SENTINEL); }
+  });
+  state.canonical = canonical;
+  const service = createPrivateCurriculumReadService(configuration);
+  await assert.rejects(service.readCatalog(validToken), hasCode("ACCESS_DENIED"));
+  assert.equal(state.reads, 0);
+});
+
+test("rejects invalid weeks without retrieving private content", async () => {
+  const { state, configuration } = setup();
+  const service = createPrivateCurriculumReadService(configuration);
+  for (const week of [0, 53, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
+    await assert.rejects(service.readWeek(validToken, week), hasCode("INVALID_WEEK"));
+  }
+  assert.equal(state.reads, 0);
+});
+
+test("does not reuse cached data after retrieval failure, tampering or staff revocation", async () => {
+  const { bytes, state, configuration } = setup();
+  const service = createPrivateCurriculumReadService(configuration);
+  await service.readCatalog(validToken);
+  state.error = true;
+  await assert.rejects(service.readCatalog(validToken), hasCode("RETRIEVAL_FAILED"));
+  state.error = false;
+  state.bytes = Buffer.from(bytes);
+  state.bytes[0] ^= 1;
+  await assert.rejects(service.readCatalog(validToken), hasCode("CATALOG_INVALID"));
+  const readsBeforeRevocation = state.reads;
+  state.canonical = staff({ status: "inactive" });
+  await assert.rejects(service.readCatalog(validToken), hasCode("ACCESS_DENIED"));
+  assert.equal(state.reads, readsBeforeRevocation);
+});
+
+test("rejects malformed or published catalogs even with a matching trusted checksum", async () => {
+  for (const bytes of [
+    Buffer.from("{", "utf8"),
+    Buffer.from(JSON.stringify({ ...fixture(), publicationStatus: "published" }), "utf8")
+  ]) {
+    const { configuration } = setup();
+    const service = createPrivateCurriculumReadService({
+      ...configuration,
+      trustedSha256: createHash("sha256").update(bytes).digest("hex"),
+      reader: { read: async () => bytes }
+    });
+    await assert.rejects(service.readCatalog(validToken), hasCode("CATALOG_INVALID"));
+  }
+  const { configuration } = setup();
+  const invalidReader = { ...configuration.reader };
+  Reflect.set(invalidReader, "read", async () => undefined);
+  const service = createPrivateCurriculumReadService({ ...configuration, reader: invalidReader });
+  await assert.rejects(service.readCatalog(validToken), hasCode("CATALOG_INVALID"));
+});

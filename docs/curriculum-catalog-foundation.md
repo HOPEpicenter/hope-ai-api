@@ -40,3 +40,21 @@ The adapter does not load or bundle the private file, provide storage, expose
 an endpoint, or authorize callers. Both returned representations can contain
 private curriculum content and require an independently enforced private
 access boundary. The original source bytes are not modified.
+
+## Private read service
+
+`createPrivateCurriculumReadService` accepts a trusted server-side reader,
+an independently trusted digest, and enabled administrator authorization
+configuration. Each read verifies a delegated `staff.access` token from an
+allowed client using the existing canonical, active, linked administrator
+boundary before invoking the reader. Missing or disabled authorization
+configuration fails closed; the legacy administrator fallback is not used.
+The reader is invoked and the checksum and draft catalog are validated on
+every request. No catalog or authorization result is cached.
+
+Catalog reads return the complete adapted source and generic catalog; weekly
+reads include the corresponding module and editorial review. These results
+contain private material and must not be logged. Failure codes contain no
+source content or underlying provider errors. A future HTTP integration must
+independently enforce its request boundary and disable response caching.
+No live reader, storage connection, or endpoint is registered by this service.

@@ -112,6 +112,13 @@ jobs:
           npx --no-install ts-node tests/discipleship/discipleshipPassportHttp.test.ts
           if ($LASTEXITCODE -ne 0) { throw "Discipleship passport HTTP boundary regressions failed" }
 
+      - name: Synthetic discipleship passport presentation regressions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          npx --no-install ts-node tests/discipleship/projectPassportPresentation.test.ts
+          if ($LASTEXITCODE -ne 0) { throw "Discipleship passport presentation regressions failed" }
+
       - name: Synthetic discipleship stage advancement regressions
         shell: pwsh
         run: |

@@ -1,8 +1,8 @@
 # Curriculum catalog foundation
 
 This internal, read-only foundation validates explicitly supplied,
-versioned curriculum catalogs. It does not load or bundle a catalog, expose
-an HTTP endpoint, or activate any runtime workflow.
+versioned curriculum catalogs. The foundation itself does not load or bundle
+a catalog, expose an HTTP endpoint, or activate any runtime workflow.
 
 `parseCurriculumCatalog` returns an isolated, deeply frozen catalog.
 `readCurriculumCatalog` and `readCurriculumModule` accept only catalogs
@@ -55,7 +55,7 @@ every request. No catalog or authorization result is cached.
 Catalog reads return the complete adapted source and generic catalog; weekly
 reads include the corresponding module and editorial review. These results
 contain private material and must not be logged. Failure codes contain no
-source content or underlying provider errors. A future HTTP integration must
+source content or underlying provider errors. An HTTP integration must
 independently enforce its request boundary and disable response caching.
 No live reader, storage connection, or endpoint is registered by this service.
 
@@ -74,3 +74,20 @@ cached content, or exposes an unauthenticated read method. Configuration and
 dependency injection are trusted server-only inputs. An approved isolated
 table, effective read-only identity access, and a separately controlled digest
 remain prerequisites; this code does not configure or activate them.
+
+## Private GET integration
+
+The Azure Functions GET route `private/curriculum/{week?}` defaults off unless
+`FEATURE_PRIVATE_CURRICULUM_READ=true`. It requires the existing administrator
+API key and a verified active linked administrator token before reading.
+Responses are non-cacheable and failures contain no catalog or provider data.
+The host binding is anonymous, as with existing functions; access is enforced
+by the application checks, not by host-level or network isolation.
+The exported runtime handler has no storage configuration or reader attached,
+so enabling the flag alone cannot activate live reads. Synthetic acceptance
+uses only trusted server-side injected reader configuration.
+
+Activation remains blocked until an isolated approved storage location,
+effective read-only runtime identity permissions, private runtime connectivity,
+and independently controlled checksum configuration are established and
+separately approved.

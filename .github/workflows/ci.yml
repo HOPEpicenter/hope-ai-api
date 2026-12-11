@@ -98,6 +98,13 @@ jobs:
           npx --no-install ts-node tests/discipleship/assignMentor.test.ts
           if ($LASTEXITCODE -ne 0) { throw "Discipleship mentor assignment regressions failed" }
 
+      - name: Synthetic digital discipleship passport regressions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          npx --no-install ts-node tests/discipleship/readDigitalDiscipleshipPassport.test.ts
+          if ($LASTEXITCODE -ne 0) { throw "Digital discipleship passport regressions failed" }
+
       - name: Local dashboard token custody regressions
         shell: pwsh
         run: |

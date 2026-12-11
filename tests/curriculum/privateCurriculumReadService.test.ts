@@ -15,6 +15,11 @@ import {
   createPrivateCurriculumTableReadService,
   type PrivateCurriculumTableReadConfiguration
 } from "../../src/services/curriculum/privateCurriculumTableReadService";
+import {
+  createPrivateCurriculumHandler,
+  getPrivateCurriculum,
+  type PrivateCurriculumContext
+} from "../../src/functions/getPrivateCurriculum";
 import { fixture } from "./syntheticCreationPathway";
 
 const TENANT = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -409,4 +414,173 @@ test("Table configuration rejects invalid keys, table names and managed identity
     { ...base, administratorAuthorization: {} }, value
   ), hasCode("CONFIGURATION_INVALID"));
   assert.equal(value.tableState.requests, 0);
+});
+
+async function withHttpEnvironment(run: () => Promise<void>): Promise<void> {
+  const previousFlag = process.env.FEATURE_PRIVATE_CURRICULUM_READ;
+  const previousKey = process.env.HOPE_ADMIN_API_KEY;
+  process.env.FEATURE_PRIVATE_CURRICULUM_READ = "true";
+  process.env.HOPE_ADMIN_API_KEY = "fictional-admin-api-key";
+  try {
+    await run();
+  } finally {
+    if (previousFlag === undefined) delete process.env.FEATURE_PRIVATE_CURRICULUM_READ;
+    else process.env.FEATURE_PRIVATE_CURRICULUM_READ = previousFlag;
+    if (previousKey === undefined) delete process.env.HOPE_ADMIN_API_KEY;
+    else process.env.HOPE_ADMIN_API_KEY = previousKey;
+  }
+}
+
+function httpRequest(accessToken = validToken, week?: string) {
+  return {
+    method: "GET",
+    headers: {
+      "x-admin-api-key": "fictional-admin-api-key",
+      authorization: `Bearer ${accessToken}`
+    },
+    params: week === undefined ? {} : { week }
+  };
+}
+
+function assertPrivateResponse(context: PrivateCurriculumContext, status: number): void {
+  assert.equal(context.res?.status, status);
+  assert.equal(context.res?.headers["cache-control"], "no-store");
+  assert.doesNotMatch(JSON.stringify(context.res?.body), new RegExp(PRIVATE_SENTINEL));
+}
+
+test("private GET returns the synthetic complete draft and all 52 authorized weeks", async () => {
+  await withHttpEnvironment(async () => {
+    const value = setup();
+    const handler = createPrivateCurriculumHandler({ getConfiguration: () => value.configuration });
+    const context: PrivateCurriculumContext = {};
+    await handler(context, httpRequest());
+    assertPrivateResponse(context, 200);
+    const catalogBody = context.res?.body;
+    assert.ok(catalogBody && typeof catalogBody === "object" && "curriculum" in catalogBody);
+    assert.ok(catalogBody.curriculum && typeof catalogBody.curriculum === "object" &&
+      "source" in catalogBody.curriculum);
+    assert.deepEqual(catalogBody.curriculum.source, value.original);
+
+    for (let week = 1; week <= 52; week++) {
+      await handler(context, httpRequest(validToken, String(week)));
+      assertPrivateResponse(context, 200);
+      const body = context.res?.body;
+      assert.ok(body && typeof body === "object" && "week" in body);
+      assert.ok(body.week && typeof body.week === "object" &&
+        "publicationStatus" in body.week && "sourceModule" in body.week &&
+        "editorialReview" in body.week);
+      assert.equal(body.week.publicationStatus, "draft_not_published");
+      assert.deepEqual(body.week.sourceModule, value.original.modules[week - 1]);
+      assert.deepEqual(body.week.editorialReview,
+        value.original.editorialReview.filter(review => review.week === week));
+    }
+    assert.equal(value.state.reads, 53);
+  });
+});
+
+test("private GET rejects disabled or unconfigured runtime without reading", async () => {
+  await withHttpEnvironment(async () => {
+    const value = setup();
+    let configurationReads = 0;
+    const handler = createPrivateCurriculumHandler({
+      getConfiguration: () => { configurationReads++; return value.configuration; }
+    });
+    const context: PrivateCurriculumContext = {};
+    delete process.env.FEATURE_PRIVATE_CURRICULUM_READ;
+    await handler(context, httpRequest());
+    assertPrivateResponse(context, 404);
+    process.env.FEATURE_PRIVATE_CURRICULUM_READ = "false";
+    await handler(context, httpRequest());
+    assertPrivateResponse(context, 404);
+    process.env.FEATURE_PRIVATE_CURRICULUM_READ = "invalid";
+    await handler(context, httpRequest());
+    assertPrivateResponse(context, 503);
+    assert.equal(configurationReads, 0);
+    assert.equal(value.state.reads, 0);
+    process.env.FEATURE_PRIVATE_CURRICULUM_READ = "true";
+    await getPrivateCurriculum(context, httpRequest());
+    assertPrivateResponse(context, 503);
+    const failingHandler = createPrivateCurriculumHandler({
+      getConfiguration: () => { throw new Error(PRIVATE_SENTINEL); }
+    });
+    await failingHandler(context, httpRequest());
+    assertPrivateResponse(context, 503);
+  });
+});
+
+test("private GET denies public, ambiguous and non-administrator requests before storage", async () => {
+  await withHttpEnvironment(async () => {
+    const value = setup();
+    const handler = createPrivateCurriculumHandler({ getConfiguration: () => value.configuration });
+    const context: PrivateCurriculumContext = {};
+    const request = httpRequest();
+    await handler(context, { ...request, headers: {} });
+    assertPrivateResponse(context, 401);
+    await handler(context, { ...request, headers: { ...request.headers, "x-admin-api-key": "invalid" } });
+    assertPrivateResponse(context, 401);
+    await handler(context, { ...request, headers: { "x-admin-api-key": "fictional-admin-api-key" } });
+    assertPrivateResponse(context, 401);
+    await handler(context, httpRequest("not-a-token"));
+    assertPrivateResponse(context, 401);
+    await handler(context, {
+      ...request,
+      rawHeaders: ["authorization", `Bearer ${validToken}`, "Authorization", `Bearer ${validToken}`]
+    });
+    assertPrivateResponse(context, 401);
+    await handler(context, httpRequest(await token({ client: OTHER_CLIENT })));
+    assertPrivateResponse(context, 403);
+    const nonAdminHandler = createPrivateCurriculumHandler({
+      getConfiguration: () => ({
+        ...value.configuration,
+        administratorAuthorization: {
+          ...value.configuration.administratorAuthorization,
+          administratorStaffIds: ["fictional-other-administrator"]
+        }
+      })
+    });
+    await nonAdminHandler(context, request);
+    assertPrivateResponse(context, 403);
+    value.state.canonical = staff({ status: "inactive" });
+    await handler(context, request);
+    assertPrivateResponse(context, 403);
+    assert.equal(value.state.reads, 0);
+  });
+});
+
+test("private GET rejects invalid methods and weeks without leaking storage errors", async () => {
+  await withHttpEnvironment(async () => {
+    const value = setup();
+    const handler = createPrivateCurriculumHandler({ getConfiguration: () => value.configuration });
+    const context: PrivateCurriculumContext = {};
+    await handler(context, { ...httpRequest(), method: "POST" });
+    assertPrivateResponse(context, 405);
+    for (const week of ["0", "53", "01", "1.5"]) {
+      await handler(context, httpRequest(validToken, week));
+      assertPrivateResponse(context, 400);
+    }
+    assert.equal(value.state.reads, 0);
+    value.state.error = true;
+    await handler(context, httpRequest());
+    assertPrivateResponse(context, 503);
+    value.state.error = false;
+    value.state.bytes = Buffer.from(value.bytes);
+    value.state.bytes[0] ^= 1;
+    await handler(context, httpRequest());
+    assertPrivateResponse(context, 503);
+  });
+});
+
+test("private GET rejects published synthetic content even with a matching checksum", async () => {
+  await withHttpEnvironment(async () => {
+    const value = setup();
+    value.state.bytes = Buffer.from(JSON.stringify({ ...fixture(), publicationStatus: "published" }));
+    const configuration = {
+      ...value.configuration,
+      trustedSha256: createHash("sha256").update(value.state.bytes).digest("hex")
+    };
+    const handler = createPrivateCurriculumHandler({ getConfiguration: () => configuration });
+    const context: PrivateCurriculumContext = {};
+    await handler(context, httpRequest());
+    assertPrivateResponse(context, 503);
+  });
 });

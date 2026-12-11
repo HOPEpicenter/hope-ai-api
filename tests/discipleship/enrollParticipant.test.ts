@@ -3,6 +3,7 @@ import { before, test } from "node:test";
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT, type JWTVerifyGetKey } from "jose";
 import type { CanonicalStaffIdentity } from "../../src/domain/staff/projectStaffDirectory";
 import type { ParticipantEnrollment } from "../../src/domain/discipleship/participantEnrollment";
+import { createStageDecision } from "../../src/domain/discipleship/stageAdvancement";
 import { InMemoryParticipantEnrollmentRepository, type ParticipantEnrollmentRepository } from "../../src/repositories/participantEnrollmentRepository";
 import { enrollParticipant, EnrollmentError, type EnrollParticipantDependencies, type EnrollmentErrorCode } from "../../src/services/discipleship/enrollParticipant";
 import { syntheticCatalog } from "./participantEnrollment.test";
@@ -123,6 +124,25 @@ test("atomic concurrent requests create once; matching retry preserves existing 
   const retry = await enrollParticipant(value.input, value.dependencies);
   assert.equal(retry.created, false);
   assert.equal(retry.enrollment.week, 2);
+});
+
+test("enrollment creation retry preserves a committed stage and week transition", async () => {
+  const value = setup();
+  const original = await enrollParticipant(value.input, value.dependencies);
+  const catalog = value.dependencies.catalog;
+  const decision = createStageDecision({
+    catalog, enrollment: original.enrollment, requestId: "decision-1", expectedRevision: 0,
+    outcome: "APPROVE", actorStaffId: "pastor-1", decidedAt: "2026-01-02T03:04:05.000Z",
+    proposedStageId: catalog.stages[1].stageId,
+    evidence: catalog.modules.map(module => ({ state: "COMPLETED", evidenceRef: `evidence-${module.week}` }))
+  });
+  assert.equal(await value.memory.recordDecision(decision), "recorded");
+  const retry = await enrollParticipant(value.input, value.dependencies);
+  assert.equal(retry.created, false);
+  assert.equal(retry.enrollment.stageId, catalog.stages[1].stageId);
+  assert.equal(retry.enrollment.week, catalog.stages[1].firstWeek);
+  assert.equal(retry.enrollment.requestId, original.enrollment.requestId);
+  assert.equal(retry.enrollment.participationAgreed, true);
 });
 
 test("different requests are duplicates across versions and changed matching retries conflict", async () => {

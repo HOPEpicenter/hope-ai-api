@@ -105,6 +105,15 @@ jobs:
           npx --no-install ts-node tests/discipleship/readDigitalDiscipleshipPassport.test.ts
           if ($LASTEXITCODE -ne 0) { throw "Digital discipleship passport regressions failed" }
 
+      - name: Synthetic discipleship stage advancement regressions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          npx --no-install ts-node tests/discipleship/stageAdvancement.test.ts
+          if ($LASTEXITCODE -ne 0) { throw "Stage advancement domain regressions failed" }
+          npx --no-install ts-node tests/discipleship/decideStageAdvancement.test.ts
+          if ($LASTEXITCODE -ne 0) { throw "Stage advancement service regressions failed" }
+
       - name: Local dashboard token custody regressions
         shell: pwsh
         run: |

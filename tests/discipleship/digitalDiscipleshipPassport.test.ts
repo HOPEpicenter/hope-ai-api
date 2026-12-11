@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  projectDigitalDiscipleshipPassport, type SyntheticCompletionEvidence
+  evaluateCompletionEvidence, projectDigitalDiscipleshipPassport, type SyntheticCompletionEvidence
 } from "../../src/domain/discipleship/digitalDiscipleshipPassport";
 import { createParticipantEnrollment } from "../../src/domain/discipleship/participantEnrollment";
 import { syntheticCatalog } from "./participantEnrollment.test";
@@ -101,4 +101,14 @@ test("unavailable evidence is distinct from an empty snapshot", () => {
     evidence: { status: "unavailable" }
   });
   assert.deepEqual(passport.totals, { COMPLETED: 0, OUTSTANDING: 0, UNVERIFIED: 0, UNAVAILABLE: 52 });
+});
+
+test("shared evidence evaluation retains only verified references outside the passport", () => {
+  const value = passportFixture();
+  const snapshot = { complete: true, records: [value.record(1), value.record(2), value.record(2)] };
+  const evaluated = evaluateCompletionEvidence(value.catalog, value.enrollment, { status: "available", snapshot });
+  assert.deepEqual(evaluated[0], { state: "COMPLETED", evidenceRef: "evidence-1" });
+  assert.deepEqual(evaluated[1], { state: "UNVERIFIED", evidenceRef: null });
+  assert.deepEqual(evaluated[2], { state: "OUTSTANDING", evidenceRef: null });
+  assert.doesNotMatch(JSON.stringify(value.project(snapshot)), /evidence-1|evidence-2/);
 });

@@ -31,20 +31,28 @@ export type DigitalDiscipleshipPassport = Readonly<{
   totals: Readonly<Record<CompletionEvidenceState, number>>;
 }>;
 
-type EvidenceRead = { status: "available"; snapshot: unknown } | { status: "unavailable" };
+export type EvidenceRead = { status: "available"; snapshot: unknown } | { status: "unavailable" };
+export type EvaluatedCompletionEvidence = Readonly<{
+  state: CompletionEvidenceState;
+  evidenceRef: string | null;
+}>;
 
 function hasExactKeys(value: object, keys: readonly string[]): boolean {
   return Object.keys(value).length === keys.length &&
     keys.every(key => Object.prototype.hasOwnProperty.call(value, key));
 }
 
-function evidenceStates(catalog: CurriculumCatalog, enrollment: ParticipantEnrollment, read: EvidenceRead): CompletionEvidenceState[] {
-  if (read.status === "unavailable") return catalog.modules.map(() => "UNAVAILABLE");
+export function evaluateCompletionEvidence(
+  catalog: CurriculumCatalog, enrollment: ParticipantEnrollment, read: EvidenceRead
+): EvaluatedCompletionEvidence[] {
+  readCurriculumCatalog(catalog);
+  const all = (state: CompletionEvidenceState) => catalog.modules.map(() => ({ state, evidenceRef: null }));
+  if (read.status === "unavailable") return all("UNAVAILABLE");
   const snapshot = read.snapshot;
   if (!snapshot || typeof snapshot !== "object" || Array.isArray(snapshot) ||
-      !hasExactKeys(snapshot, ["complete", "records"])) return catalog.modules.map(() => "UNVERIFIED");
+      !hasExactKeys(snapshot, ["complete", "records"])) return all("UNVERIFIED");
   const value = snapshot as { complete?: unknown; records?: unknown };
-  if (value.complete !== true || !Array.isArray(value.records)) return catalog.modules.map(() => "UNVERIFIED");
+  if (value.complete !== true || !Array.isArray(value.records)) return all("UNVERIFIED");
 
   const byWeek = new Map<number, SyntheticCompletionEvidence[]>();
   const byReference = new Map<string, number>();
@@ -53,7 +61,7 @@ function evidenceStates(catalog: CurriculumCatalog, enrollment: ParticipantEnrol
         !hasExactKeys(item, [
           "visitorId", "curriculumId", "curriculumVersion", "moduleId", "week",
           "status", "evidenceRef", "verifiedByStaffId", "verifiedAt"
-        ])) return catalog.modules.map(() => "UNVERIFIED");
+        ])) return all("UNVERIFIED");
     const record = item as Partial<SyntheticCompletionEvidence>;
     const module = typeof record.week === "number" && Number.isSafeInteger(record.week) && record.week >= 1
       ? catalog.modules[record.week - 1] : undefined;
@@ -61,7 +69,7 @@ function evidenceStates(catalog: CurriculumCatalog, enrollment: ParticipantEnrol
         record.curriculumVersion !== enrollment.curriculumVersion || record.status !== "verified" ||
         !validEnrollmentIdentifier(record.evidenceRef) || !validEnrollmentIdentifier(record.verifiedByStaffId) ||
         !validUtcTimestamp(record.verifiedAt) || !module || module.moduleId !== record.moduleId) {
-      return catalog.modules.map(() => "UNVERIFIED");
+      return all("UNVERIFIED");
     }
     const evidence = record as SyntheticCompletionEvidence;
     byWeek.set(evidence.week, [...(byWeek.get(evidence.week) ?? []), evidence]);
@@ -69,8 +77,10 @@ function evidenceStates(catalog: CurriculumCatalog, enrollment: ParticipantEnrol
   }
   return catalog.modules.map(module => {
     const records = byWeek.get(module.week) ?? [];
-    if (records.length === 0) return "OUTSTANDING";
-    return records.length === 1 && byReference.get(records[0].evidenceRef) === 1 ? "COMPLETED" : "UNVERIFIED";
+    if (records.length === 0) return { state: "OUTSTANDING", evidenceRef: null };
+    return records.length === 1 && byReference.get(records[0].evidenceRef) === 1
+      ? { state: "COMPLETED", evidenceRef: records[0].evidenceRef }
+      : { state: "UNVERIFIED", evidenceRef: null };
   });
 }
 
@@ -82,7 +92,7 @@ export function projectDigitalDiscipleshipPassport(input: {
   evidence: EvidenceRead;
 }): DigitalDiscipleshipPassport {
   const catalog = readCurriculumCatalog(input.catalog);
-  const states = evidenceStates(catalog, input.enrollment, input.evidence);
+  const states = evaluateCompletionEvidence(catalog, input.enrollment, input.evidence);
   const totals: Record<CompletionEvidenceState, number> = {
     COMPLETED: 0, OUTSTANDING: 0, UNVERIFIED: 0, UNAVAILABLE: 0
   };
@@ -90,7 +100,7 @@ export function projectDigitalDiscipleshipPassport(input: {
     stageId: stage.stageId,
     order: stage.order,
     modules: catalog.modules.filter(module => module.stageId === stage.stageId).map(module => {
-      const evidenceState = states[module.week - 1];
+      const evidenceState = states[module.week - 1].state;
       totals[evidenceState]++;
       return { moduleId: module.moduleId, week: module.week, evidenceState };
     })

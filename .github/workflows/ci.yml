@@ -77,6 +77,13 @@ jobs:
           npx --no-install ts-node tests/curriculum/curriculumCatalog.test.ts
           if ($LASTEXITCODE -ne 0) { throw "Curriculum catalog regressions failed" }
 
+      - name: Synthetic participant enrollment regressions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          npx --no-install ts-node tests/discipleship/enrollParticipant.test.ts
+          if ($LASTEXITCODE -ne 0) { throw "Participant enrollment regressions failed" }
+
       - name: Local dashboard token custody regressions
         shell: pwsh
         run: |

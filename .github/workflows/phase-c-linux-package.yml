@@ -63,8 +63,8 @@ jobs:
               }
           )
 
-          if ($definitions.Count -ne 94) {
-            throw "Expected 94 functions; found $($definitions.Count)"
+          if ($definitions.Count -ne 95) {
+            throw "Expected 95 functions; found $($definitions.Count)"
           }
 
           foreach ($directory in $definitions) {

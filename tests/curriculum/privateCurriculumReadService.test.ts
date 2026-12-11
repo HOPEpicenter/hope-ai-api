@@ -1,14 +1,20 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { before, test } from "node:test";
+import { TableClient } from "@azure/data-tables";
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT, type JWTVerifyGetKey } from "jose";
 import type { CanonicalStaffIdentity } from "../../src/domain/staff/projectStaffDirectory";
 import type { EntraStaffTokenVerificationConfiguration } from "../../src/services/authorization/verifyEntraStaffAccessToken";
+import type { HopeTableClientConfig } from "../../src/shared/storage/createHopeTableClient";
 import {
   createPrivateCurriculumReadService,
   PrivateCurriculumError,
   type PrivateCurriculumReadConfiguration
 } from "../../src/services/curriculum/privateCurriculumReadService";
+import {
+  createPrivateCurriculumTableReadService,
+  type PrivateCurriculumTableReadConfiguration
+} from "../../src/services/curriculum/privateCurriculumTableReadService";
 import { fixture } from "./syntheticCreationPathway";
 
 const TENANT = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -256,4 +262,151 @@ test("rejects malformed or published catalogs even with a matching trusted check
   Reflect.set(invalidReader, "read", async () => undefined);
   const service = createPrivateCurriculumReadService({ ...configuration, reader: invalidReader });
   await assert.rejects(service.readCatalog(validToken), hasCode("CATALOG_INVALID"));
+});
+
+function tableSetup() {
+  const { configuration, state } = setup();
+  const bytes = Buffer.from(JSON.stringify(fixture()).padEnd(34803, " "), "utf8");
+  const tableState = {
+    requests: 0,
+    status: 200,
+    body: {
+      PartitionKey: "fictional-partition",
+      RowKey: "fictional-version",
+      "catalogBytes@odata.type": "Edm.Binary",
+      catalogBytes: bytes.toString("base64")
+    } as Record<string, unknown>
+  };
+  const tableConfiguration: PrivateCurriculumTableReadConfiguration = {
+    trustedSha256: createHash("sha256").update(bytes).digest("hex"),
+    administratorAuthorization: configuration.administratorAuthorization,
+    authorizationDependencies: configuration.authorizationDependencies,
+    table: {
+      endpoint: "https://fictionaltable.table.core.windows.net",
+      managedIdentityClientId: CLIENT,
+      tableName: "FictionalCatalog",
+      partitionKey: "fictional-partition",
+      rowKey: "fictional-version"
+    }
+  };
+  function createTableClient(tableName: string, config: HopeTableClientConfig): TableClient {
+    assert.equal(config.mode, "managed-identity");
+    assert.equal(config.connectionString, undefined);
+    assert.equal(config.managedIdentityClientId, CLIENT);
+    assert.equal(tableName, tableConfiguration.table.tableName);
+    return new TableClient(tableConfiguration.table.endpoint, tableName, {
+      retryOptions: { maxRetries: 0 },
+      httpClient: {
+        async sendRequest(request) {
+          tableState.requests++;
+          assert.equal(request.method, "GET");
+          assert.match(request.url, /fictional-partition/);
+          assert.match(request.url, /fictional-version/);
+          const headers = request.headers;
+          headers.set("content-type", "application/json;odata=minimalmetadata");
+          return {
+            request,
+            status: tableState.status,
+            headers,
+            bodyAsText: JSON.stringify(tableState.body)
+          };
+        }
+      }
+    });
+  }
+  return { bytes, state, tableState, tableConfiguration, createTableClient };
+}
+
+test("Table point reads decode synthetic Edm.Binary and retain verified draft provenance", async () => {
+  const value = tableSetup();
+  const service = createPrivateCurriculumTableReadService(value.tableConfiguration, value);
+  const catalog = await service.readCatalog(validToken);
+  assert.equal(value.bytes.length, 34803);
+  assert.equal(catalog.sourceSha256, value.tableConfiguration.trustedSha256);
+  assert.deepEqual(catalog.source, fixture());
+  const week = await service.readWeek(validToken, 42);
+  assert.equal(week.publicationStatus, "draft_not_published");
+  assert.deepEqual(week.editorialReview[0], fixture().editorialReview[0]);
+  assert.equal(value.tableState.requests, 2);
+});
+
+test("Table reads authorize before retrieval and recheck active administrator status", async () => {
+  const value = tableSetup();
+  const service = createPrivateCurriculumTableReadService(value.tableConfiguration, value);
+  await assert.rejects(service.readCatalog("not-a-token"), hasCode("ACCESS_DENIED"));
+  assert.equal(value.tableState.requests, 0);
+  await service.readCatalog(validToken);
+  value.state.canonical = staff({ status: "inactive" });
+  await assert.rejects(service.readWeek(validToken, 42), hasCode("ACCESS_DENIED"));
+  assert.equal(value.tableState.requests, 1);
+});
+
+test("Table read failures, malformed properties and tampering fail without fallback", async () => {
+  const value = tableSetup();
+  const service = createPrivateCurriculumTableReadService(value.tableConfiguration, value);
+  await service.readCatalog(validToken);
+  value.tableState.status = 403;
+  value.tableState.body = { error: { code: "Forbidden", message: PRIVATE_SENTINEL } };
+  await assert.rejects(service.readCatalog(validToken), hasCode("RETRIEVAL_FAILED"));
+  value.tableState.status = 404;
+  await assert.rejects(service.readCatalog(validToken), hasCode("RETRIEVAL_FAILED"));
+  value.tableState.status = 200;
+  for (const body of [
+    {},
+    { catalogBytes: value.bytes.toString("base64") },
+    { "catalogBytes@odata.type": "Edm.Binary", catalogBytes: "" },
+    { "catalogBytes@odata.type": "Edm.Binary", catalogBytes: Buffer.alloc(65537).toString("base64") }
+  ]) {
+    value.tableState.body = body;
+    await assert.rejects(service.readCatalog(validToken), hasCode("RETRIEVAL_FAILED"));
+  }
+  const altered = Buffer.from(value.bytes);
+  altered[0] ^= 1;
+  value.tableState.body = {
+    "catalogBytes@odata.type": "Edm.Binary",
+    catalogBytes: altered.toString("base64")
+  };
+  await assert.rejects(service.readCatalog(validToken), hasCode("CATALOG_INVALID"));
+});
+
+test("Table reads reject a published catalog even with its independently configured checksum", async () => {
+  const value = tableSetup();
+  const bytes = Buffer.from(JSON.stringify({ ...fixture(), publicationStatus: "published" }));
+  value.tableState.body = {
+    "catalogBytes@odata.type": "Edm.Binary",
+    catalogBytes: bytes.toString("base64")
+  };
+  const configuration = {
+    ...value.tableConfiguration,
+    trustedSha256: createHash("sha256").update(bytes).digest("hex")
+  };
+  const service = createPrivateCurriculumTableReadService(configuration, value);
+  await assert.rejects(service.readCatalog(validToken), hasCode("CATALOG_INVALID"));
+});
+
+test("Table configuration rejects invalid keys, table names and managed identity settings", () => {
+  const value = tableSetup();
+  const base = value.tableConfiguration;
+  const variants = [
+    { ...base.table, tableName: "not-valid" },
+    { ...base.table, partitionKey: "" },
+    { ...base.table, rowKey: "unsafe/key" },
+    { ...base.table, partitionKey: "x".repeat(1025) }
+  ];
+  for (const table of variants) {
+    assert.throws(() => createPrivateCurriculumTableReadService({ ...base, table }, value), hasCode("CONFIGURATION_INVALID"));
+  }
+  for (const table of [
+    { ...base.table, endpoint: "http://invalid" },
+    { ...base.table, managedIdentityClientId: "" }
+  ]) {
+    assert.throws(() => createPrivateCurriculumTableReadService({ ...base, table }), hasCode("CONFIGURATION_INVALID"));
+  }
+  assert.throws(() => createPrivateCurriculumTableReadService(
+    { ...base, trustedSha256: "" }, value
+  ), hasCode("CONFIGURATION_INVALID"));
+  assert.throws(() => createPrivateCurriculumTableReadService(
+    { ...base, administratorAuthorization: {} }, value
+  ), hasCode("CONFIGURATION_INVALID"));
+  assert.equal(value.tableState.requests, 0);
 });

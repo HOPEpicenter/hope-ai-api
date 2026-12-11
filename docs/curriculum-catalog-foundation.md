@@ -58,3 +58,19 @@ contain private material and must not be logged. Failure codes contain no
 source content or underlying provider errors. A future HTTP integration must
 independently enforce its request boundary and disable response caching.
 No live reader, storage connection, or endpoint is registered by this service.
+
+## Private Table read service
+
+`createPrivateCurriculumTableReadService` composes the private read service
+with a managed-identity Table point reader. Trusted server configuration
+specifies the endpoint, user-assigned identity, table, partition and row keys,
+and an independently controlled SHA-256. The entity's `catalogBytes` property
+must be nonempty `Edm.Binary` and no larger than 64 KiB. The SDK decodes it
+to bytes; the existing service verifies the digest and draft status on every
+authorized read. The digest must not be taken from the entity.
+
+The reader never creates a table, writes data, falls back to credentials or
+cached content, or exposes an unauthenticated read method. Configuration and
+dependency injection are trusted server-only inputs. An approved isolated
+table, effective read-only identity access, and a separately controlled digest
+remain prerequisites; this code does not configure or activate them.

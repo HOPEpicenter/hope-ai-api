@@ -84,6 +84,13 @@ jobs:
           npx --no-install ts-node tests/discipleship/enrollParticipant.test.ts
           if ($LASTEXITCODE -ne 0) { throw "Participant enrollment regressions failed" }
 
+      - name: Synthetic discipleship cohort regressions
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          npx --no-install ts-node tests/discipleship/cohortManagement.test.ts
+          if ($LASTEXITCODE -ne 0) { throw "Discipleship cohort regressions failed" }
+
       - name: Local dashboard token custody regressions
         shell: pwsh
         run: |

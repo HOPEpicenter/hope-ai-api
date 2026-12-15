@@ -1,3 +1,6 @@
+import { DateTime } from "luxon";
+import { REPORT_TZ } from "../../shared/time/reportTime";
+
 export const SIX_WEEK_FOLLOWUP_SCHEMA_VERSION = 1 as const;
 
 export type SixWeekFollowupEventType =
@@ -137,8 +140,38 @@ function normalizeText(value: unknown): string {
   return String(value ?? "").trim();
 }
 
+export function normalizeSixWeekAsOf(value?: string): string {
+  const normalized = String(value ?? "").trim();
+
+  if (!normalized) return new Date().toISOString();
+
+  if (/^\d{4}-\d{2}-\d{2}$/.test(normalized)) {
+    const local = DateTime.fromISO(normalized, {
+      zone: REPORT_TZ
+    });
+    const iso = local.toUTC().toISO();
+
+    if (local.toISODate() === normalized && iso) return iso;
+
+    throw new Error("asOf must be a valid ISO date or timestamp");
+  }
+
+  const parsed = new Date(normalized);
+  if (Number.isNaN(parsed.getTime())) {
+    throw new Error("asOf must be a valid ISO date or timestamp");
+  }
+
+  return parsed.toISOString();
+}
+
 function dateOnly(value: string): string {
-  return value.slice(0, 10);
+  const date = DateTime.fromISO(normalizeSixWeekAsOf(value), {
+    zone: REPORT_TZ
+  }).toISODate();
+
+  if (!date) throw new Error("Invalid ministry calendar date");
+
+  return date;
 }
 
 function addDays(date: string, days: number): string {

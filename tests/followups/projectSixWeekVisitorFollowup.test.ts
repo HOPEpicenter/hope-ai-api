@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {
   projectSixWeekVisitorFollowup,
+  normalizeSixWeekAsOf,
   type SixWeekFollowupEvent
 } from "../../src/domain/followups/projectSixWeekVisitorFollowup";
 
@@ -168,4 +169,44 @@ assert.equal(projectSixWeekVisitorFollowup([...scopedEvents, {
   ...baseEvents[1], eventId: "evt-owner-later", occurredAt: "2026-08-22T12:00:00.000Z",
   data: { ownerStaffId: "other-staff" }
 }])?.responsibleMinistryAreaId, null);
+function calendarStatus(firstVisitDate: string, asOf: string) {
+  const events: SixWeekFollowupEvent[] = [
+    {
+      ...baseEvents[0],
+      occurredAt: `${firstVisitDate}T12:00:00.000Z`,
+      data: { ...baseEvents[0].data, firstVisitDate }
+    },
+    {
+      ...baseEvents[2],
+      occurredAt: `${firstVisitDate}T13:00:00.000Z`
+    }
+  ];
+
+  const plan = projectSixWeekVisitorFollowup(events, asOf);
+  assert(plan);
+  assert.equal(plan.tasks[0].status, "completed");
+  assert.equal(plan.nextTask?.weekNumber, 2);
+
+  return plan.nextTask;
+}
+
+// Winter: Eastern midnight is 05:00 UTC.
+assert.equal(calendarStatus("2026-12-07", "2026-12-15T00:00:00Z")?.status, "due");
+assert.equal(calendarStatus("2026-12-07", "2026-12-15T04:59:59Z")?.status, "due");
+assert.equal(calendarStatus("2026-12-07", "2026-12-15T05:00:00Z")?.status, "overdue");
+
+// Summer: Eastern midnight is 04:00 UTC.
+assert.equal(calendarStatus("2026-08-19", "2026-08-27T03:59:59Z")?.status, "due");
+assert.equal(calendarStatus("2026-08-19", "2026-08-27T04:00:00Z")?.status, "overdue");
+
+// Explicit local calendar dates and unchanged due dates.
+assert.equal(calendarStatus("2026-12-07", "2026-12-14")?.status, "due");
+assert.equal(calendarStatus("2026-12-07", "2026-12-14")?.dueDate, "2026-12-14");
+assert.equal(calendarStatus("2026-12-07", "2026-12-14T04:59:59Z")?.status, "upcoming");
+assert.equal(normalizeSixWeekAsOf("2026-12-14"), "2026-12-14T05:00:00.000Z");
+assert.equal(normalizeSixWeekAsOf("2026-08-26"), "2026-08-26T04:00:00.000Z");
+assert.throws(() => normalizeSixWeekAsOf("2026-02-30"));
+
+console.log("EASTERN_CALENDAR_REGRESSIONS=PASS");
+
 console.log("projectSixWeekVisitorFollowup.test.ts passed");

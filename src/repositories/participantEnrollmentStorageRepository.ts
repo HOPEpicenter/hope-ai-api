@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
-import type { TableClient } from "@azure/data-tables";
+import type { TableClient, TransactionAction } from "@azure/data-tables";
 import { isParticipantEnrollment, validEnrollmentIdentifier, type ParticipantEnrollment } from "../domain/discipleship/participantEnrollment";
-import type { ParticipantEnrollmentRepository } from "./participantEnrollmentRepository";
+import type { ParticipantEnrollmentRepository, StageAdvancementEnrollmentRepository, StageDecisionReceipt } from "./participantEnrollmentRepository";
+import { readCurriculumCatalog, type CurriculumCatalog } from "../domain/curriculum/curriculumCatalog";
+import { enrollmentMatchesCatalog, isStageDecisionForCatalog, type StageDecision } from "../domain/discipleship/stageAdvancement";
 
 const HEAD_ROW = "enrollment";
 const MAX_JSON_BYTES = 16384;
@@ -46,7 +48,7 @@ function storageError(error: unknown): { status: unknown; code: unknown } {
 
 /** Disconnected create/read adapter. The caller owns table lifecycle and access.
  * No authorization decisions, endpoint registration, environment lookup, table
- * creation, upserts, or progress writes. Future decisions must use atomic
+ * creation, upserts, or progress writes. The transactional extension below uses atomic
  * same-partition head/receipt transactions; revision zero is the initial head.
  */
 export class ParticipantEnrollmentStorageRepository implements ParticipantEnrollmentRepository {
@@ -74,6 +76,11 @@ export class ParticipantEnrollmentStorageRepository implements ParticipantEnroll
   }
 
   async get(visitorId: string, curriculumId: string): Promise<ParticipantEnrollment | null> {
+    const head = await this.readHead(visitorId, curriculumId);
+    return head === null ? null : head.enrollment;
+  }
+
+  protected async readHead(visitorId: string, curriculumId: string) {
     const key = partitionKey(visitorId, curriculumId);
     let entity;
     try {
@@ -98,9 +105,132 @@ export class ParticipantEnrollmentStorageRepository implements ParticipantEnroll
           (entity.revision === 0 && (record.week !== 1 || record.stageId !== record.initialStageId))) {
         throw new Error("INVALID_STORED_ENROLLMENT");
       }
-      return record;
+      return { enrollment: record, revision: entity.revision, etag: entity.etag };
     } catch {
       throw new Error("INVALID_STORED_ENROLLMENT");
+    }
+  }
+}
+
+function decisionRow(requestId: string): string {
+  if (!validEnrollmentIdentifier(requestId)) throw new Error("INVALID_DECISION_IDENTITY");
+  return `decision-${requestId}`;
+}
+
+function canonicalDecision(value: unknown, catalog: CurriculumCatalog): StageDecision {
+  if (!isStageDecisionForCatalog(value, catalog)) throw new Error("INVALID_STAGE_DECISION");
+  const decision: StageDecision = {
+    requestId: value.requestId, visitorId: value.visitorId, curriculumId: value.curriculumId,
+    curriculumVersion: value.curriculumVersion, expectedRevision: value.expectedRevision,
+    outcome: value.outcome, actorStaffId: value.actorStaffId, decidedAt: value.decidedAt,
+    previousStageId: value.previousStageId, previousWeek: value.previousWeek,
+    proposedStageId: value.proposedStageId, proposedWeek: value.proposedWeek,
+    evidence: value.evidence.map(item => ({ moduleId: item.moduleId, week: item.week,
+      state: item.state, evidenceRef: item.evidenceRef }))
+  };
+  if (Buffer.byteLength(JSON.stringify(decision), "utf8") > MAX_JSON_BYTES) throw new Error("DECISION_RECORD_TOO_LARGE");
+  return decision;
+}
+
+export type StageAdvancementTable = Pick<TableClient, "createEntity" | "getEntity" | "submitTransaction">;
+
+/** Disconnected transactional extension of the existing enrollment repository.
+ * Same head address/schema, separate create-only receipts, no table lifecycle,
+ * environment access, authorization decisions or live wiring. */
+export class StageAdvancementStorageRepository extends ParticipantEnrollmentStorageRepository implements StageAdvancementEnrollmentRepository {
+  private readonly catalog: CurriculumCatalog;
+  constructor(private readonly transactions: StageAdvancementTable, catalog: CurriculumCatalog) {
+    super(transactions);
+    this.catalog = readCurriculumCatalog(catalog);
+  }
+
+  private async decisionHead(visitorId: string, curriculumId: string) {
+    if (curriculumId !== this.catalog.curriculumId) throw new Error("INVALID_DECISION_IDENTITY");
+    const head = await this.readHead(visitorId, curriculumId);
+    if (head === null) return null;
+    if (!enrollmentMatchesCatalog(head.enrollment, this.catalog) ||
+        typeof head.etag !== "string" || !head.etag.length || head.etag === "*") {
+      throw new Error("INVALID_DECISION_HEAD");
+    }
+    return { enrollment: head.enrollment, revision: head.revision, etag: head.etag };
+  }
+
+  async getForDecision(visitorId: string, curriculumId: string): Promise<{ enrollment: ParticipantEnrollment; revision: number } | null> {
+    const head = await this.decisionHead(visitorId, curriculumId);
+    return head === null ? null : { enrollment: head.enrollment, revision: head.revision };
+  }
+
+  async getDecision(visitorId: string, curriculumId: string, requestId: string): Promise<StageDecisionReceipt | null> {
+    if (curriculumId !== this.catalog.curriculumId) throw new Error("INVALID_DECISION_IDENTITY");
+    const key = partitionKey(visitorId, curriculumId), row = decisionRow(requestId);
+    let entity;
+    try { entity = await this.transactions.getEntity(key, row); }
+    catch (error) {
+      const { status, code } = storageError(error);
+      if (status === 404 && (code === "ResourceNotFound" || code === "EntityNotFound")) return null;
+      throw new Error("DECISION_READ_UNAVAILABLE");
+    }
+    let decision: StageDecision;
+    try {
+      if (entity.partitionKey !== key || entity.rowKey !== row || entity.schemaVersion !== 1 ||
+          entity.recordType !== "stage-decision" || entity.visitorId !== visitorId || entity.curriculumId !== curriculumId ||
+          entity.requestId !== requestId || typeof entity.decisionJson !== "string" ||
+          Buffer.byteLength(entity.decisionJson, "utf8") > MAX_JSON_BYTES) throw new Error("INVALID_STORED_DECISION");
+      decision = canonicalDecision(JSON.parse(entity.decisionJson), this.catalog);
+      if (decision.visitorId !== visitorId || decision.curriculumId !== curriculumId || decision.requestId !== requestId ||
+          entity.revisionAfter !== decision.expectedRevision + 1 || JSON.stringify(decision) !== entity.decisionJson) {
+        throw new Error("INVALID_STORED_DECISION");
+      }
+    } catch { throw new Error("INVALID_STORED_DECISION"); }
+    // Receipt first, head second: a later committed head is valid historical evidence.
+    const head = await this.decisionHead(visitorId, curriculumId);
+    const revisionAfter = decision.expectedRevision + 1;
+    const week = decision.outcome === "APPROVE" ? decision.proposedWeek : decision.previousWeek;
+    const stage = decision.outcome === "APPROVE" ? decision.proposedStageId : decision.previousStageId;
+    if (!head || head.revision < revisionAfter || head.enrollment.week < week ||
+        (head.revision === revisionAfter && (head.enrollment.week !== week || head.enrollment.stageId !== stage))) {
+      throw new Error("INCONSISTENT_DECISION_RECEIPT");
+    }
+    return { decision, revisionAfter };
+  }
+
+  async recordDecision(value: StageDecision): Promise<"recorded" | "exists" | "stale" | "missing" | "uncertain"> {
+    // Snapshot before any await. Domain validation does not establish authorization.
+    const decision = canonicalDecision(value, this.catalog);
+    const { visitorId, curriculumId, requestId } = decision;
+    const key = partitionKey(visitorId, curriculumId), row = decisionRow(requestId);
+    if (await this.getDecision(visitorId, curriculumId, requestId)) return "exists";
+    const head = await this.decisionHead(visitorId, curriculumId);
+    if (!head) return "missing";
+    if (head.revision !== decision.expectedRevision || head.enrollment.curriculumVersion !== decision.curriculumVersion ||
+        head.enrollment.stageId !== decision.previousStageId || head.enrollment.week !== decision.previousWeek) {
+      // A concurrent matching request may have committed between the point reads.
+      return await this.getDecision(visitorId, curriculumId, requestId) ? "exists" : "stale";
+    }
+    const revisionAfter = head.revision + 1;
+    const enrollment = canonicalRecord(decision.outcome === "APPROVE" ? {
+      ...head.enrollment, stageId: decision.proposedStageId, week: decision.proposedWeek
+    } : head.enrollment);
+    const actions: TransactionAction[] = [
+      ["create", { partitionKey: key, rowKey: row, schemaVersion: 1, recordType: "stage-decision",
+        visitorId, curriculumId, requestId, revisionAfter, decisionJson: JSON.stringify(decision) }],
+      ["update", { partitionKey: key, rowKey: HEAD_ROW, schemaVersion: 1, revision: revisionAfter,
+        visitorId, curriculumId, enrollmentJson: JSON.stringify(enrollment) }, "Replace", { etag: head.etag }]
+    ];
+    try {
+      await this.transactions.submitTransaction(actions);
+      return "recorded";
+    } catch (error) {
+      const { status } = storageError(error);
+      if (status !== 409 && status !== 412) return "uncertain";
+      // No automatic resubmission. Check receipt before classifying a conflict.
+      try {
+        if (await this.getDecision(visitorId, curriculumId, requestId)) return "exists";
+        const current = await this.decisionHead(visitorId, curriculumId);
+        if (await this.getDecision(visitorId, curriculumId, requestId)) return "exists";
+        if (current && (current.revision !== head.revision || current.etag !== head.etag)) return "stale";
+      } catch { return "uncertain"; }
+      return "uncertain";
     }
   }
 }

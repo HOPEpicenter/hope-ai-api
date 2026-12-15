@@ -786,6 +786,9 @@ jobs:
             npx --no-install ts-node tests/discipleship/stageAdvancementStorageRepository.test.ts
             if ($LASTEXITCODE -ne 0) { throw "Durable pastoral stage advancement Azurite test failed" }
             Write-Host "[PASS] Durable pastoral stage advancement Azurite proof"
+            npx --no-install ts-node tests/discipleship/completionEvidenceStorageRepository.test.ts
+            if ($LASTEXITCODE -ne 0) { throw "Durable completion evidence Azurite test failed" }
+            Write-Host "[PASS] Durable completion evidence Azurite proof"
 
             Write-Host "[PASS] OAuth staff writer participation Azurite proof"
           }

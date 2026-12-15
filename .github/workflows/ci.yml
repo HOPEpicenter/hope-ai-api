@@ -777,6 +777,9 @@ jobs:
               throw "Bulk Care receipt storage Azurite test failed"
             }
             Write-Host "[PASS] Bulk Care receipt storage Azurite proof"
+            npx --no-install ts-node tests/discipleship/participantEnrollmentStorageRepository.test.ts
+            if ($LASTEXITCODE -ne 0) { throw "Durable participant enrollment Azurite test failed" }
+            Write-Host "[PASS] Durable participant enrollment Azurite proof"
 
             Write-Host "[PASS] OAuth staff writer participation Azurite proof"
           }

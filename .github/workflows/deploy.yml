@@ -87,6 +87,7 @@ jobs:
             '1522cd48e3fd69479efa5f062e657628e8a298fd'
             'fb01925c214e06e4c613d0a7f22c8f6497c3a673'
             '2070e9d35e27827b6e8a53a4227512b98b8840ee'
+            'f306f83070faa7f980d29a4bf3a9430168090489'
           )
           if ($ciBlob -cnotin $trustedCiBlobs) {
             throw 'The target commit does not contain an approved CI workflow definition.'

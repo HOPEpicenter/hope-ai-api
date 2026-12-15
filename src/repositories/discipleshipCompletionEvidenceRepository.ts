@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import type { TableClient, TransactionAction } from "@azure/data-tables";
 import { readCurriculumCatalog, type CurriculumCatalog } from "../domain/curriculum/curriculumCatalog";
-import { canonicalCompletion, canonicalCorrection, canonicalCorrectionIntent, completionIdentity, completionRef, projectVerifiedCompletion,
-  type CompletionIdentity, type VerifiedModuleCompletion, type EvidenceCorrection, type EvidenceCorrectionIntent } from "../domain/discipleship/completionEvidence";
+import { canonicalCompletion, canonicalSupportingEvidence, canonicalCorrection, canonicalCorrectionIntent, completionIdentity, completionRef, projectVerifiedCompletion,
+  type CompletionIdentity, type ModuleIdentity, type VerifiedModuleCompletion, type EvidenceCorrection, type EvidenceCorrectionIntent } from "../domain/discipleship/completionEvidence";
 import { enrollmentMatchesCatalog } from "../domain/discipleship/stageAdvancement";
 import { enrollmentPartitionKey, enrollmentRevisionAction, ParticipantEnrollmentStorageRepository, StageAdvancementStorageRepository } from "./participantEnrollmentStorageRepository";
 import type { StageDecisionReceipt } from "./participantEnrollmentRepository";
@@ -42,7 +42,8 @@ export class DiscipleshipCompletionEvidenceStorageRepository implements Disciple
   private readonly catalog: CurriculumCatalog;
   private readonly enrollments: ParticipantEnrollmentStorageRepository;
   private readonly decisions: StageAdvancementStorageRepository;
-  constructor(private readonly table: CompletionEvidenceTable, catalog: CurriculumCatalog) {
+  constructor(private readonly table: CompletionEvidenceTable, catalog: CurriculumCatalog,
+      private readonly readSupportingEvidence?: (identity: ModuleIdentity, sourceRef: string) => Promise<unknown>) {
     this.catalog = readCurriculumCatalog(catalog);
     this.enrollments = new ParticipantEnrollmentStorageRepository(table);
     this.decisions = new StageAdvancementStorageRepository(table, catalog);
@@ -166,6 +167,13 @@ export class DiscipleshipCompletionEvidenceStorageRepository implements Disciple
     if (snapshot.active.some(v=>v.moduleId===record.moduleId) || snapshot.records.some(v=>v.requestId===record.requestId || v.supportingEvidence.sourceRef===record.supportingEvidence.sourceRef) ||
         snapshot.corrections.some(c=>c.requestId===record.requestId) || record.evidenceRef !== completionRef(record, prior.length ? record.requestId : undefined) ||
         (prior.length && (!lastWithdrawal || Date.parse(lastWithdrawal.correctedAt)>Date.parse(record.verifiedAt)))) return "uncertain";
+    // Durable provider eligibility is checked after the shared head snapshot.
+    // A concurrent source withdrawal increments that same conditional head.
+    if (this.readSupportingEvidence) {
+      const identity = { ...completionIdentity(record, this.catalog), moduleId: record.moduleId, week: record.week };
+      const eligible = canonicalSupportingEvidence(await this.readSupportingEvidence(identity, record.supportingEvidence.sourceRef), identity, this.catalog);
+      if (!same(eligible, record.supportingEvidence)) throw new Error("SUPPORTING_EVIDENCE_CHANGED");
+    }
     const key = enrollmentPartitionKey(record.visitorId, record.curriculumId), recordJson = JSON.stringify(record), revisionAfter=head.revision+1;
     const actions: TransactionAction[] = [
       ["create", { partitionKey: key, rowKey: moduleRow(record), schemaVersion: 1, recordType: "module-completion", recordJson, revisionAfter }],

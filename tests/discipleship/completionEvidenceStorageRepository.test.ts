@@ -18,6 +18,8 @@ import { completionRef, type ModuleIdentity } from "../../src/domain/discipleshi
 import { fixture } from "../curriculum/syntheticCreationPathway";
 import { createTrustedDiscipleshipProviders } from "../../src/services/discipleship/createTrustedDiscipleshipProviders";
 import { createDiscipleshipComposition } from "../../src/services/discipleship/createDiscipleshipComposition";
+import { createDisconnectedDiscipleshipRuntime } from "../../src/services/discipleship/createDisconnectedDiscipleshipRuntime";
+import { createDiscipleshipPassportHttpHandler, type DiscipleshipPassportHttpContext } from "../../src/functions/_shared/discipleshipPassportHttp";
 
 // Published Azurite development account only. No environment connection strings.
 if (process.env.HOPE_ASSIGNMENT_AZURITE_TABLE_PORT !== "11002") throw new Error("LOCAL_AZURITE_REQUIRED");
@@ -477,6 +479,7 @@ async function main() {
     const providerVisitors=[providerId,providerId2,providerId3,providerId4,providerId5,providerId6,providerId7];
     const providerIdentity={...identity,visitorId:providerId};
     let catalogBytes:Uint8Array=bytes;
+    let catalogReads=0, catalogUnavailable=false;
     let loseApprovalAck=true, loseLearningAck=true;
     let beforeProviderCommit:(()=>Promise<void>)|undefined;
     let beforeMentorCommit:(()=>Promise<void>)|undefined;
@@ -520,13 +523,57 @@ async function main() {
     const uncertainMentor={...mentor,staffId:"synthetic-uncertain-mentor"};
     const decisionMentor={...mentor,staffId:"synthetic-decision-mentor"};
     const legacyMentor={...mentor,staffId:"synthetic-legacy-mentor"};
-    const providerConfig={...common,table:providerTable,readCatalogBytes:async()=>catalogBytes,
+    const providerConfig={...common,table:providerTable,readCatalogBytes:async()=>{catalogReads++;if(catalogUnavailable)throw new Error("SYNTHETIC_SOURCE_UNAVAILABLE");return catalogBytes;},
       trustedSha256:createHash("sha256").update(bytes).digest("hex"),ownerStaffIds:[pastor.staffId],
       authorization:{...common.authorization,readStaffDirectory:async()=>[actor,leader,mentor,alternateMentor,uncertainMentor,decisionMentor,legacyMentor]},
       visitors:{async getById(visitorId:string){return providerVisitors.includes(visitorId)?{visitorId,name:"Fictional",createdAt:"",updatedAt:""}:null;}}};
     const providers=await createTrustedDiscipleshipProviders(providerConfig);
     const activationRequest={accessToken,requestId:"provider-activate",decision:"approved_for_operational_use" as const,curriculumId:catalog.curriculumId,curriculumVersion:catalog.version,sourceSha256:providerConfig.trustedSha256};
+    const runtimeConfig={feature:"true",readFeature:"true",writeFeature:"true",providers};
+    const runtime=createDisconnectedDiscipleshipRuntime(runtimeConfig);
+    const passportInput={accessToken,visitorId:providerId};
+    const enrollmentInput={accessToken,visitorId:providerId,requestId:`enroll-${providerId}`,participationAgreed:true};
+    const readRecoveryInput={accessToken,mentorStaffId:mentor.staffId};
+    const approveInput={...readRecoveryInput,requestId:"runtime-gated-approval",basis:"pastor_reviewed_suitability" as const};
+    const httpRead=async(boundary:typeof runtime=runtime,feature:unknown="true",token=accessToken)=>{
+      const context:DiscipleshipPassportHttpContext={};
+      await createDiscipleshipPassportHttpHandler({feature,runtime:boundary})(context,{method:"GET",headers:{authorization:`Bearer ${token}`},params:{visitorId:providerId}});
+      assert.ok(context.res);return context.res;
+    };
+    step("DISCONNECTED_RUNTIME_GATES");
+    const readsBeforeGates=catalogReads;
+    for(const disabled of [createDisconnectedDiscipleshipRuntime(),createDisconnectedDiscipleshipRuntime({providers}),
+      createDisconnectedDiscipleshipRuntime({...runtimeConfig,feature:"false"}),
+      createDisconnectedDiscipleshipRuntime({...runtimeConfig,readFeature:undefined,writeFeature:undefined})]) {
+      await assert.rejects(disabled.readPassport(passportInput),/DISABLED/);
+      await assert.rejects(disabled.enroll(enrollmentInput),/DISABLED/);
+      await assert.rejects(disabled.inspectMentorRecovery(readRecoveryInput),/DISABLED/);
+      await assert.rejects(disabled.approveMentor(approveInput),/DISABLED/);
+      assert.equal((await httpRead(disabled)).status,404);
+    }
+    const readOnly=createDisconnectedDiscipleshipRuntime({...runtimeConfig,writeFeature:"false"});
+    const writeOnly=createDisconnectedDiscipleshipRuntime({...runtimeConfig,readFeature:"false"});
+    await assert.rejects(readOnly.enroll(enrollmentInput),/DISABLED/);
+    await assert.rejects(writeOnly.readPassport(passportInput),/DISABLED/);
+    for(const malformed of [createDisconnectedDiscipleshipRuntime({...runtimeConfig,feature:true}),
+      createDisconnectedDiscipleshipRuntime({...runtimeConfig,writeFeature:"yes"}),
+      createDisconnectedDiscipleshipRuntime({...runtimeConfig,readFeature:null}),
+      createDisconnectedDiscipleshipRuntime({...runtimeConfig,providers:undefined})]) {
+      await assert.rejects(malformed.readPassport(passportInput),/UNAVAILABLE/);
+      await assert.rejects(malformed.enroll(enrollmentInput),/UNAVAILABLE/);
+      assert.equal((await httpRead(malformed)).status,503);
+    }
+    assert.equal((await httpRead(runtime,"false")).status,404);
+    assert.equal(catalogReads,readsBeforeGates);
+    await assert.rejects(runtime.readPassport(passportInput),/ACTIVATION_REQUIRED/);
+    await assert.rejects(runtime.enroll(enrollmentInput),/ACTIVATION_REQUIRED/);
+    await assert.rejects(runtime.approveMentor(approveInput),/ACTIVATION_REQUIRED/);
+    assert.equal((await httpRead()).status,503);
+    assert.equal(await enrollmentReader.get(providerId,curriculum),null);
+    assert.equal("approveCurriculum" in runtime,false);
+    assert.equal("compose" in runtime,false);
     await assert.rejects(providers.compose(accessToken),/ACTIVATION_REQUIRED/);
+    console.log("[PASS] Default-off read and write controls, invalid configuration and missing activation deny operations without enrollment writes");
     const nonOwner=await createTrustedDiscipleshipProviders({...providerConfig,ownerStaffIds:[leader.staffId]});
     await assert.rejects(nonOwner.approveCurriculum(activationRequest),/ACCESS_DENIED/);
     actor={...pastor,status:"inactive"};await assert.rejects(providers.approveCurriculum(activationRequest),/ACCESS_DENIED/);actor=pastor;
@@ -536,91 +583,96 @@ async function main() {
     assert.equal((await providers.approveCurriculum(activationRequest)).created,false);
     await assert.rejects(providers.approveCurriculum({...activationRequest,requestId:"other-activation"}),/PROVIDER_WRITE_UNCONFIRMED/);
     catalogBytes=Buffer.from("changed");await assert.rejects(providers.compose(accessToken));catalogBytes=bytes;
-    const durable=await providers.compose(accessToken);
+    const durable=runtime;
     for(const visitorId of providerVisitors)await durable.enroll({accessToken,visitorId,requestId:`enroll-${visitorId}`,participationAgreed:true});
+    const runtimeCohort=await durable.createCohort({...cohortInput,cohortId:"runtime-cohort",requestId:"runtime-cohort-create"});
+    assert.equal(runtimeCohort.created,true);
+    assert.equal((await durable.assignCohort({...memberInput,visitorId:providerId,cohortId:runtimeCohort.cohort.cohortId,requestId:"runtime-membership"})).created,true);
     const providerState=()=>durable.readPastoralState({accessToken,visitorId:providerId});
+    assert.equal((await providerState()).passport.cohortId,"runtime-cohort");
     const review=(week:number,requestId:string)=>({...providerIdentity,moduleId:catalog.modules[week-1].moduleId,week,accessToken,requestId,basis:"pastor_observed_learning" as const,observation:"Fictional participant demonstrated the module's central truth."});
     const verificationFor=(r:ReturnType<typeof review>,ref:string,requestId:string):VerifyModuleCompletionRequest=>({...providerIdentity,moduleId:r.moduleId,week:r.week,accessToken,requestId,supportingEvidenceRef:ref,attestation:"reviewed_module_completion"});
     const review1=review(1,"learning-review-one");
-    await assert.rejects(providers.recordLearningReview({...review1,basis:"attendance" as typeof review1.basis}));
-    await assert.rejects(providers.recordLearningReview({...review1,reviewer:pastor.staffId} as typeof review1));
-    actor={...pastor,roleLabel:"Staff"};await assert.rejects(providers.recordLearningReview(review1),/ACCESS_DENIED/);actor=pastor;
+    await assert.rejects(runtime.recordLearningReview({...review1,basis:"attendance" as typeof review1.basis}));
+    await assert.rejects(runtime.recordLearningReview({...review1,reviewer:pastor.staffId} as typeof review1));
+    actor={...pastor,roleLabel:"Staff"};await assert.rejects(runtime.recordLearningReview(review1),/ACCESS_DENIED/);actor=pastor;
     await assert.rejects(durable.verifyCompletion(verificationFor(review1,"caller-invented-source","bad-verification")),/SUPPORTING_EVIDENCE_UNAVAILABLE/);
-    const saved1=await providers.recordLearningReview(review1);assert.equal(saved1.created,false); // recovered lost acknowledgement
-    assert.deepEqual(await providers.recordLearningReview(review1),{created:false,sourceRef:saved1.sourceRef});
-    await assert.rejects(providers.recordLearningReview({...review1,observation:"A different fictional observation."}),/PROVIDER_WRITE_UNCONFIRMED/);
-    await assert.rejects(providers.recordLearningReview({...review(2,review1.requestId)}),/PROVIDER_WRITE_UNCONFIRMED/);
+    const saved1=await runtime.recordLearningReview(review1);assert.equal(saved1.created,false); // recovered lost acknowledgement
+    assert.deepEqual(await runtime.recordLearningReview(review1),{created:false,sourceRef:saved1.sourceRef});
+    await assert.rejects(runtime.recordLearningReview({...review1,observation:"A different fictional observation."}),/PROVIDER_WRITE_UNCONFIRMED/);
+    await assert.rejects(runtime.recordLearningReview({...review(2,review1.requestId)}),/PROVIDER_WRITE_UNCONFIRMED/);
     const withdrawRequest={...providerIdentity,moduleId:review1.moduleId,week:1,accessToken,sourceRef:saved1.sourceRef,requestId:"withdraw-unused-one",expectedRevision:0};
-    beforeProviderCommit=async()=>{assert.equal((await providers.withdrawUnusedLearningReview(withdrawRequest)).created,true);};
+    beforeProviderCommit=async()=>{assert.equal((await runtime.withdrawUnusedLearningReview(withdrawRequest)).created,true);};
     await assert.rejects(durable.verifyCompletion(verificationFor(review1,saved1.sourceRef,"racing-verification")));
     assert.equal((await providerState()).enrollmentRevision,1);
     assert.equal((await providerState()).passport.totals.COMPLETED,0);
-    assert.equal((await providers.withdrawUnusedLearningReview(withdrawRequest)).created,false);
+    assert.equal((await runtime.withdrawUnusedLearningReview(withdrawRequest)).created,false);
     await assert.rejects(durable.verifyCompletion(verificationFor(review1,saved1.sourceRef,"withdrawn-verification")),/SUPPORTING_EVIDENCE_UNAVAILABLE/);
-    const review2=review(1,"learning-review-two"),saved2=await providers.recordLearningReview(review2);
+    const review2=review(1,"learning-review-two"),saved2=await runtime.recordLearningReview(review2);
     const verified2=await durable.verifyCompletion(verificationFor(review2,saved2.sourceRef,"provider-verified"));assert.equal(verified2.created,true);
-    await assert.rejects(providers.withdrawUnusedLearningReview({...withdrawRequest,sourceRef:saved2.sourceRef,requestId:"withdraw-used",expectedRevision:2}),/USE_EXISTING_COMPLETION_CORRECTION/);
+    await assert.rejects(runtime.withdrawUnusedLearningReview({...withdrawRequest,sourceRef:saved2.sourceRef,requestId:"withdraw-used",expectedRevision:2}),/USE_EXISTING_COMPLETION_CORRECTION/);
     const providerCorrection={...withdrawal(1,verified2.completion.evidenceRef,"provider-correction",2),...providerIdentity};
     assert.equal((await durable.correctCompletion(providerCorrection)).created,true);
     await assert.rejects(durable.verifyCompletion(verificationFor(review2,saved2.sourceRef,"reuse-used-source")));
-    const replacementReview=review(1,"provider-replacement"),replacementSource=await providers.recordLearningReview(replacementReview);
+    const replacementReview=review(1,"provider-replacement"),replacementSource=await runtime.recordLearningReview(replacementReview);
     assert.equal((await durable.verifyCompletion(verificationFor(replacementReview,replacementSource.sourceRef,"provider-replacement-verification"))).created,true);
-    for(const m of firstStageModules.slice(1)){const r=review(m.week,`provider-learning-${m.week}`),s=await providers.recordLearningReview(r);assert.equal((await durable.verifyCompletion(verificationFor(r,s.sourceRef,`provider-verify-${m.week}`))).created,true);}
+    for(const m of firstStageModules.slice(1)){const r=review(m.week,`provider-learning-${m.week}`),s=await runtime.recordLearningReview(r);assert.equal((await durable.verifyCompletion(verificationFor(r,s.sourceRef,`provider-verify-${m.week}`))).created,true);}
     const beforeAdvance=await providerState();assert.equal(beforeAdvance.passport.totals.COMPLETED,firstStageModules.length);
     const providerAdvance={...advanceInput,...providerIdentity,requestId:"provider-stage-approval",expectedRevision:beforeAdvance.enrollmentRevision};
     assert.equal((await durable.decideAdvancement(providerAdvance)).created,true);
     const approvalInput={accessToken,mentorStaffId:mentor.staffId,requestId:"provider-mentor-approval",basis:"pastor_reviewed_suitability" as const};
     await assert.rejects(durable.assignMentor({...mentorInput,visitorId:providerId,requestId:"before-approval"}),/MENTOR_UNSUITABLE/);
-    const suitability=await providers.approveMentor(approvalInput);assert.equal(suitability.created,false); // matching lost acknowledgement
-    assert.deepEqual(await providers.approveMentor(approvalInput),suitability);
-    await assert.rejects(providers.approveMentor({...approvalInput,requestId:"conflicting-approval"}),/RETRY_CONFLICT/);
+    const suitability=await runtime.approveMentor(approvalInput);assert.equal(suitability.created,false); // matching lost acknowledgement
+    assert.deepEqual(await runtime.approveMentor(approvalInput),suitability);
+    await assert.rejects(runtime.approveMentor({...approvalInput,requestId:"conflicting-approval"}),/RETRY_CONFLICT/);
     const mentorWithdraw={accessToken,mentorStaffId:mentor.staffId,evidenceRef:suitability.record.evidenceRef,requestId:"provider-mentor-withdraw"};
-    beforeMentorCommit=async()=>{await assert.rejects(providers.withdrawMentor(mentorWithdraw),/MENTOR_PROVIDER_BUSY/);};
+    beforeMentorCommit=async()=>{await assert.rejects(runtime.withdrawMentor(mentorWithdraw),/MENTOR_PROVIDER_BUSY/);};
     const durableAssignment=await durable.assignMentor({...mentorInput,visitorId:providerId,requestId:"provider-mentor-assign"});assert.equal(durableAssignment.created,true);
-    assert.equal((await providers.withdrawMentor(mentorWithdraw)).created,true);
-    assert.equal((await providers.withdrawMentor(mentorWithdraw)).created,false);
+    assert.equal((await runtime.withdrawMentor(mentorWithdraw)).created,true);
+    assert.equal((await runtime.withdrawMentor(mentorWithdraw)).created,false);
     await assert.rejects(durable.assignMentor({...mentorInput,visitorId:providerId2,requestId:"after-withdrawal"}),/MENTOR_UNSUITABLE/);
     assert.deepEqual(await mentors.get(providerId,curriculum),durableAssignment.assignment);
     const restartedProviders=await createTrustedDiscipleshipProviders({...providerConfig,table:makeClient()});
+    const restartedRuntime=createDisconnectedDiscipleshipRuntime({...runtimeConfig,providers:restartedProviders});
     // Withdrawal wins after initial suitability read but before write guard.
-    const alt=await providers.approveMentor({...approvalInput,mentorStaffId:alternateMentor.staffId,requestId:"alternate-approval"});
-    beforeMentorGuard=async()=>{assert.equal((await restartedProviders.withdrawMentor({...mentorWithdraw,mentorStaffId:alternateMentor.staffId,evidenceRef:alt.record.evidenceRef,requestId:"alternate-withdrawal"})).created,true);};
+    const alt=await runtime.approveMentor({...approvalInput,mentorStaffId:alternateMentor.staffId,requestId:"alternate-approval"});
+    beforeMentorGuard=async()=>{assert.equal((await restartedRuntime.withdrawMentor({...mentorWithdraw,mentorStaffId:alternateMentor.staffId,evidenceRef:alt.record.evidenceRef,requestId:"alternate-withdrawal"})).created,true);};
     await assert.rejects(durable.assignMentor({...mentorInput,visitorId:providerId2,mentorStaffId:alternateMentor.staffId,requestId:"withdrawal-wins"}));
     assert.equal(await mentors.get(providerId2,curriculum),null);
     // Unknown write outcome must retain the guard across process restart.
-    const uncertain=await providers.approveMentor({...approvalInput,mentorStaffId:uncertainMentor.staffId,requestId:"uncertain-approval"});
+    const uncertain=await runtime.approveMentor({...approvalInput,mentorStaffId:uncertainMentor.staffId,requestId:"uncertain-approval"});
     failMentorWrite=true;
     await assert.rejects(durable.assignMentor({...mentorInput,visitorId:providerId2,mentorStaffId:uncertainMentor.staffId,requestId:"uncertain-assignment"}));
     failMentorWrite=false;
-    await assert.rejects(restartedProviders.withdrawMentor({...mentorWithdraw,mentorStaffId:uncertainMentor.staffId,evidenceRef:uncertain.record.evidenceRef,requestId:"uncertain-withdrawal"}),/MENTOR_PROVIDER_BUSY/);
+    await assert.rejects(restartedRuntime.withdrawMentor({...mentorWithdraw,mentorStaffId:uncertainMentor.staffId,evidenceRef:uncertain.record.evidenceRef,requestId:"uncertain-withdrawal"}),/MENTOR_PROVIDER_BUSY/);
     assert.equal(await mentors.get(providerId2,curriculum),null);
     step("DURABLE_MENTOR_OPERATION_RECOVERY");
     const inspect=async(mentorStaffId:string)=>{
-      const result=await restartedProviders.inspectMentorRecovery({accessToken,mentorStaffId});assert.ok(result);return result;
+      const result=await restartedRuntime.inspectMentorRecovery({accessToken,mentorStaffId});assert.ok(result);return result;
     };
     const recoveryRequest=(mentorStaffId:string,operationId:string,requestId:string)=>({accessToken,mentorStaffId,operationId,requestId});
     const blocked=await inspect(uncertainMentor.staffId);
     const recovery=recoveryRequest(uncertainMentor.staffId,blocked.operationId,"cancel-uncertain");
-    actor={...pastor,roleLabel:"Staff"};await assert.rejects(restartedProviders.recoverMentorOperation(recovery),/ACCESS_DENIED/);actor=pastor;
+    actor={...pastor,roleLabel:"Staff"};await assert.rejects(restartedRuntime.recoverMentorOperation(recovery),/ACCESS_DENIED/);actor=pastor;
     const uncertainKey=key("mentor-suitability",[uncertainMentor.staffId]);
     const startKey=`start-${blocked.operationId}`;
     const originalStart=await client.getEntity(uncertainKey,startKey);
     await client.deleteEntity(uncertainKey,startKey); // synthetic corruption only
-    await assert.rejects(restartedProviders.recoverMentorOperation(recovery),/PROVIDER_CORRUPT/);
+    await assert.rejects(restartedRuntime.recoverMentorOperation(recovery),/PROVIDER_CORRUPT/);
     assert.equal((await client.getEntity(uncertainKey,"guard")).token,blocked.operationId);
     await client.createEntity({partitionKey:uncertainKey,rowKey:startKey,schemaVersion:1,recordType:"mentor-provider-start",recordJson:originalStart.recordJson as string});
     // Commit cancellation, lose the opportunity to release the guard, then restart.
     failMentorRelease=true;
-    await assert.rejects(providers.recoverMentorOperation(recovery),/MENTOR_GUARD_RELEASE_UNCONFIRMED/);
+    await assert.rejects(runtime.recoverMentorOperation(recovery),/MENTOR_GUARD_RELEASE_UNCONFIRMED/);
     failMentorRelease=false;
     assert.equal((await inspect(uncertainMentor.staffId)).operationId,blocked.operationId);
-    const recoveredMentor=await Promise.all([restartedProviders.recoverMentorOperation(recovery),providers.recoverMentorOperation(recovery)]);
+    const recoveredMentor=await Promise.all([restartedRuntime.recoverMentorOperation(recovery),runtime.recoverMentorOperation(recovery)]);
     assert.deepEqual(recoveredMentor[0].terminal,recoveredMentor[1].terminal);
     assert.equal(recoveredMentor.filter(r=>r.created).length,1);
     assert.equal(recoveredMentor[0].terminal.outcome,"cancelled");
-    assert.equal(await restartedProviders.inspectMentorRecovery({accessToken,mentorStaffId:uncertainMentor.staffId}),null);
+    assert.equal(await restartedRuntime.inspectMentorRecovery({accessToken,mentorStaffId:uncertainMentor.staffId}),null);
     assert.equal(await mentors.get(providerId2,curriculum),null);
-    assert.deepEqual((await restartedProviders.recoverMentorOperation(recovery)).terminal,recoveredMentor[0].terminal);
+    assert.deepEqual((await restartedRuntime.recoverMentorOperation(recovery)).terminal,recoveredMentor[0].terminal);
 
     // The terminal transaction can commit before the conditional delete. A
     // restart must finish that exact guard release, never recreate the outcome.
@@ -630,15 +682,15 @@ async function main() {
     const interruptedGuard=await inspect(uncertainMentor.staffId);
     const interruptedRecovery=recoveryRequest(uncertainMentor.staffId,interruptedGuard.operationId,"delete-interrupted-recovery");
     failGuardDelete=true;
-    await assert.rejects(providers.recoverMentorOperation(interruptedRecovery),/MENTOR_GUARD_RELEASE_UNCONFIRMED/);
+    await assert.rejects(runtime.recoverMentorOperation(interruptedRecovery),/MENTOR_GUARD_RELEASE_UNCONFIRMED/);
     failGuardDelete=false;
     const fencedGuard=await client.getEntity(uncertainKey,"guard");
     assert.equal(fencedGuard.terminalOperationId,interruptedGuard.operationId);
     const terminalRow=await client.getEntity(uncertainKey,`terminal-${interruptedGuard.operationId}`);
-    const resumedRelease=await restartedProviders.recoverMentorOperation(interruptedRecovery);
+    const resumedRelease=await restartedRuntime.recoverMentorOperation(interruptedRecovery);
     assert.equal(resumedRelease.created,false);
     assert.deepEqual(resumedRelease.terminal,JSON.parse(terminalRow.recordJson as string));
-    assert.equal(await restartedProviders.inspectMentorRecovery({accessToken,mentorStaffId:uncertainMentor.staffId}),null);
+    assert.equal(await restartedRuntime.inspectMentorRecovery({accessToken,mentorStaffId:uncertainMentor.staffId}),null);
     assert.equal(await mentors.get(providerId2,curriculum),null);
     console.log("[PASS] Interrupted exact-ETag guard delete resumes from immutable terminal receipt");
 
@@ -647,7 +699,7 @@ async function main() {
     let delayedOperation="", newerOperation="";
     beforeMentorCommit=async()=>{
       const guard=await inspect(uncertainMentor.staffId);delayedOperation=guard.operationId;
-      const result=await restartedProviders.recoverMentorOperation(recoveryRequest(uncertainMentor.staffId,guard.operationId,"cancel-delayed"));
+      const result=await restartedRuntime.recoverMentorOperation(recoveryRequest(uncertainMentor.staffId,guard.operationId,"cancel-delayed"));
       assert.equal(result.terminal.outcome,"cancelled");
       failMentorWrite=true;
       await assert.rejects(durable.assignMentor({...mentorInput,visitorId:providerId3,mentorStaffId:uncertainMentor.staffId,requestId:"newer-guard"}));
@@ -658,7 +710,7 @@ async function main() {
     await assert.rejects(durable.assignMentor({...mentorInput,visitorId:providerId2,mentorStaffId:uncertainMentor.staffId,requestId:"delayed-assignment"}));
     assert.equal(await mentors.get(providerId2,curriculum),null);
     assert.equal((await inspect(uncertainMentor.staffId)).operationId,newerOperation);
-    assert.equal((await restartedProviders.recoverMentorOperation(recoveryRequest(uncertainMentor.staffId,newerOperation,"cancel-newer"))).terminal.outcome,"cancelled");
+    assert.equal((await restartedRuntime.recoverMentorOperation(recoveryRequest(uncertainMentor.staffId,newerOperation,"cancel-newer"))).terminal.outcome,"cancelled");
     assert.equal(await mentors.get(providerId3,curriculum),null);
 
     // Assignment wins, acknowledgement is lost, guard release is interrupted.
@@ -671,48 +723,48 @@ async function main() {
     const originalOutcome=await client.getEntity(committedPk,committedRow);
     assert.equal((await client.getEntity(committedPk,"record")).operationId,committedGuard.operationId);
     await client.deleteEntity(committedPk,committedRow); // synthetic corruption only
-    await assert.rejects(restartedProviders.recoverMentorOperation(committedRecovery),/MENTOR_OPERATION_CORRUPT/);
+    await assert.rejects(restartedRuntime.recoverMentorOperation(committedRecovery),/MENTOR_OPERATION_CORRUPT/);
     assert.equal((await inspect(uncertainMentor.staffId)).operationId,committedGuard.operationId);
     await client.createEntity({partitionKey:committedPk,rowKey:committedRow,schemaVersion:1,recordType:"mentor-assignment-operation",recordJson:originalOutcome.recordJson as string});
     loseMentorReleaseAck=true;
-    const committedResult=await providers.recoverMentorOperation(committedRecovery);
+    const committedResult=await runtime.recoverMentorOperation(committedRecovery);
     assert.equal(committedResult.created,false); // terminal transaction committed; acknowledgement lost
     assert.equal(committedResult.terminal.outcome,"committed");
     assert.deepEqual(await mentors.get(providerId4,curriculum),committed.assignment);
-    assert.deepEqual((await restartedProviders.recoverMentorOperation(committedRecovery)).terminal,committedResult.terminal);
-    assert.equal(await restartedProviders.inspectMentorRecovery({accessToken,mentorStaffId:uncertainMentor.staffId}),null);
+    assert.deepEqual((await restartedRuntime.recoverMentorOperation(committedRecovery)).terminal,committedResult.terminal);
+    assert.equal(await restartedRuntime.inspectMentorRecovery({accessToken,mentorStaffId:uncertainMentor.staffId}),null);
 
     // Same-partition suitability decision is cancelled before its delayed write.
     const decisionApproval={...approvalInput,mentorStaffId:decisionMentor.staffId,requestId:"decision-cancelled"};
     beforeMentorDecision=async()=>{
       const g=await inspect(decisionMentor.staffId);
-      assert.equal((await restartedProviders.recoverMentorOperation(recoveryRequest(decisionMentor.staffId,g.operationId,"cancel-approval"))).terminal.outcome,"cancelled");
+      assert.equal((await restartedRuntime.recoverMentorOperation(recoveryRequest(decisionMentor.staffId,g.operationId,"cancel-approval"))).terminal.outcome,"cancelled");
     };
-    await assert.rejects(providers.approveMentor(decisionApproval),/MENTOR_DECISION_CANCELLED/);
-    const newDecision=await providers.approveMentor({...decisionApproval,requestId:"decision-approved"});
+    await assert.rejects(runtime.approveMentor(decisionApproval),/MENTOR_DECISION_CANCELLED/);
+    const newDecision=await runtime.approveMentor({...decisionApproval,requestId:"decision-approved"});
     assert.equal(newDecision.created,true);
     const decisionWithdraw={...mentorWithdraw,mentorStaffId:decisionMentor.staffId,evidenceRef:newDecision.record.evidenceRef,requestId:"decision-withdraw-cancelled"};
     beforeMentorDecision=async()=>{
       const g=await inspect(decisionMentor.staffId);
-      assert.equal((await restartedProviders.recoverMentorOperation(recoveryRequest(decisionMentor.staffId,g.operationId,"cancel-withdrawal"))).terminal.outcome,"cancelled");
+      assert.equal((await restartedRuntime.recoverMentorOperation(recoveryRequest(decisionMentor.staffId,g.operationId,"cancel-withdrawal"))).terminal.outcome,"cancelled");
     };
-    await assert.rejects(providers.withdrawMentor(decisionWithdraw),/MENTOR_DECISION_CANCELLED/);
+    await assert.rejects(runtime.withdrawMentor(decisionWithdraw),/MENTOR_DECISION_CANCELLED/);
     assert.equal((await durable.assignMentor({...mentorInput,visitorId:providerId5,mentorStaffId:decisionMentor.staffId,requestId:"approval-survives-cancelled-withdrawal"})).created,true);
-    assert.equal((await providers.withdrawMentor({...decisionWithdraw,requestId:"decision-withdraw-complete"})).created,true);
+    assert.equal((await runtime.withdrawMentor({...decisionWithdraw,requestId:"decision-withdraw-complete"})).created,true);
 
     step("EXPLICIT_MENTOR_REAPPROVAL");
     const reapproval={...approvalInput,requestId:"mentor-reapproval",previousEvidenceRef:suitability.record.evidenceRef};
-    actor={...pastor,roleLabel:"Staff"};await assert.rejects(restartedProviders.reapproveMentor(reapproval),/ACCESS_DENIED/);actor=pastor;
-    await assert.rejects(restartedProviders.reapproveMentor({...reapproval,previousEvidenceRef:"wrong-reference"}),/MENTOR_REAPPROVAL_INVALID/);
-    const reapproved=await restartedProviders.reapproveMentor(reapproval);assert.equal(reapproved.created,true);
+    actor={...pastor,roleLabel:"Staff"};await assert.rejects(restartedRuntime.reapproveMentor(reapproval),/ACCESS_DENIED/);actor=pastor;
+    await assert.rejects(restartedRuntime.reapproveMentor({...reapproval,previousEvidenceRef:"wrong-reference"}),/MENTOR_REAPPROVAL_INVALID/);
+    const reapproved=await restartedRuntime.reapproveMentor(reapproval);assert.equal(reapproved.created,true);
     assert.notEqual(reapproved.record.evidenceRef,suitability.record.evidenceRef);
-    assert.deepEqual((await restartedProviders.reapproveMentor(reapproval)).record,reapproved.record);
-    assert.deepEqual((await restartedProviders.approveMentor(approvalInput)).record,suitability.record);
-    assert.deepEqual((await restartedProviders.withdrawMentor(mentorWithdraw)).record.evidenceRef,suitability.record.evidenceRef);
+    assert.deepEqual((await restartedRuntime.reapproveMentor(reapproval)).record,reapproved.record);
+    assert.deepEqual((await restartedRuntime.approveMentor(approvalInput)).record,suitability.record);
+    assert.deepEqual((await restartedRuntime.withdrawMentor(mentorWithdraw)).record.evidenceRef,suitability.record.evidenceRef);
     const reassigned=await durable.assignMentor({...mentorInput,visitorId:providerId6,requestId:"new-approval-assignment"});
     assert.equal(reassigned.assignment.suitabilityEvidenceRef,reapproved.record.evidenceRef);
     assert.deepEqual(await mentors.get(providerId,curriculum),durableAssignment.assignment);
-    await assert.rejects(restartedProviders.reapproveMentor({...reapproval,requestId:"unnecessary-reapproval"}),/MENTOR_REAPPROVAL_INVALID/);
+    await assert.rejects(restartedRuntime.reapproveMentor({...reapproval,requestId:"unnecessary-reapproval"}),/MENTOR_REAPPROVAL_INVALID/);
 
     // Phase 42C approval/withdrawal rows remain readable as immutable baseline;
     // a legacy guard lacks a fencing receipt and cannot be expired or removed.
@@ -722,20 +774,57 @@ async function main() {
     const legacyAssignment=await durable.assignMentor({...mentorInput,visitorId:providerId7,mentorStaffId:legacyMentor.staffId,requestId:"legacy-approval-assignment"});
     assert.equal(legacyAssignment.assignment.suitabilityEvidenceRef,legacyApproval.evidenceRef);
     await client.createEntity({partitionKey:legacyMentorKey,rowKey:"guard",schemaVersion:1,recordType:"mentor-provider-guard",token:"legacy-token",intentJson:JSON.stringify({operation:"assign",requestId:"legacy-unknown",visitorId:providerId7,curriculumId:curriculum}),recordedAt:timestamp});
-    await assert.rejects(restartedProviders.inspectMentorRecovery({accessToken,mentorStaffId:legacyMentor.staffId}),/MENTOR_LEGACY_GUARD_REQUIRES_RECONCILIATION/);
-    await assert.rejects(restartedProviders.recoverMentorOperation(recoveryRequest(legacyMentor.staffId,"legacy-token","unsafe-legacy-cancel")),/MENTOR_LEGACY_GUARD_REQUIRES_RECONCILIATION/);
+    await assert.rejects(restartedRuntime.inspectMentorRecovery({accessToken,mentorStaffId:legacyMentor.staffId}),/MENTOR_LEGACY_GUARD_REQUIRES_RECONCILIATION/);
+    await assert.rejects(restartedRuntime.recoverMentorOperation(recoveryRequest(legacyMentor.staffId,"legacy-token","unsafe-legacy-cancel")),/MENTOR_LEGACY_GUARD_REQUIRES_RECONCILIATION/);
     assert.equal((await client.getEntity(legacyMentorKey,"guard")).token,"legacy-token");
     assert.equal((await client.getEntity(legacyMentorKey,"approval")).recordJson,JSON.stringify(legacyApproval));
     console.log("[PASS] Assignment/cancellation race orderings, lost acknowledgements, concurrent recovery, stale guard fencing, explicit reapproval and legacy preservation");
     console.log("MENTOR_PROVIDER_RECOVERY_AZURITE=PASS");
     console.log("MENTOR_REAPPROVAL_AZURITE=PASS");
-    const restartedDurable=await restartedProviders.compose(accessToken);
+    const restartedDurable=restartedRuntime;
     assert.deepEqual(await restartedDurable.readPastoralState({accessToken,visitorId:providerId}),await providerState());
     assert.equal((await providerState()).passport.mentorStaffId,mentor.staffId);
     assert.equal((await providerState()).passport.recordedEnrollmentStageId,catalog.stages[1].stageId);
     assert.ok(!JSON.stringify(await providerState()).includes(review1.observation));
     console.log("[PASS] Durable owner approval, learning review and invalidation race, existing correction, replacement, advancement, mentor withdrawal race and restart");
     console.log("DISCIPLESHIP_TRUSTED_PROVIDERS_AZURITE=PASS");
+
+    step("DISCONNECTED_RUNTIME_FRESHNESS_AND_HTTP");
+    const stateBeforeRuntimeChecks=await providerState();
+    const response=await httpRead();
+    assert.equal(response.status,200);
+    assert.equal(response.headers["cache-control"],"no-store");
+    assert.deepEqual(response.body,{ok:true,passport:stateBeforeRuntimeChecks.passport});
+    assert.doesNotMatch(JSON.stringify(response.body),/"evidenceRef"|"sourceReferences"|"observation"|"suitabilityEvidenceRef"|"verifiedByStaffId"/);
+    assert.equal(JSON.stringify(response.body).includes(accessToken),false);
+    assert.deepEqual(await readOnly.readPassport(passportInput),stateBeforeRuntimeChecks.passport);
+    assert.equal((await writeOnly.enroll(enrollmentInput)).created,false);
+    const beforeDenied=catalogReads;
+    actor={...pastor,status:"inactive"};
+    assert.equal((await httpRead()).status,403);
+    await assert.rejects(runtime.enroll(enrollmentInput),/ACCESS_DENIED/);
+    assert.equal(catalogReads,beforeDenied);
+    actor=pastor;
+    catalogBytes=Buffer.from("changed after established runtime");
+    assert.equal((await httpRead()).status,503);
+    await assert.rejects(runtime.enroll(enrollmentInput));
+    await assert.rejects(runtime.inspectMentorRecovery(readRecoveryInput));
+    catalogBytes=bytes;catalogUnavailable=true;
+    assert.equal((await httpRead()).status,503);
+    await assert.rejects(runtime.enroll(enrollmentInput));
+    catalogUnavailable=false;
+    const activationPk=key("curriculum-activation",[catalog.curriculumId,catalog.version]);
+    const activationEntity=await client.getEntity(activationPk,"approval");
+    await client.deleteEntity(activationPk,"approval"); // synthetic fixture only
+    await assert.rejects(runtime.readPassport(passportInput),/ACTIVATION_REQUIRED/);
+    await assert.rejects(runtime.enroll(enrollmentInput),/ACTIVATION_REQUIRED/);
+    await assert.rejects(runtime.inspectMentorRecovery(readRecoveryInput),/ACTIVATION_REQUIRED/);
+    assert.equal((await httpRead()).status,503);
+    await client.createEntity({partitionKey:activationPk,rowKey:"approval",schemaVersion:1,recordType:"curriculum-activation",recordJson:activationEntity.recordJson as string});
+    assert.deepEqual(await restartedRuntime.readPastoralState(passportInput),stateBeforeRuntimeChecks);
+    assert.deepEqual(await providerState(),stateBeforeRuntimeChecks);
+    console.log("[PASS] Fresh activation on retained runtime; changed or unavailable bytes and inactive actor deny access; HTTP returns minimal Passport; history preserved");
+    console.log("DISCONNECTED_DISCIPLESHIP_RUNTIME_AZURITE=PASS");
 
     step("INCOMPLETE_AND_UNAVAILABLE_READS");
     // Corrupt only the temporary synthetic table. A missing receipt must not

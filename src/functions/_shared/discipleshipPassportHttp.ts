@@ -4,6 +4,7 @@ import {
   type ReadDigitalDiscipleshipPassportDependencies
 } from "../../services/discipleship/readDigitalDiscipleshipPassport";
 import { parseBearerToken, readUnambiguousHeader } from "./unambiguousRequestHeaders";
+import { DiscipleshipRuntimeError, type createDisconnectedDiscipleshipRuntime } from "../../services/discipleship/createDisconnectedDiscipleshipRuntime";
 
 type PassportRequest = {
   method?: string;
@@ -23,6 +24,7 @@ export type DiscipleshipPassportHttpContext = { res?: PassportResponse };
 export type DiscipleshipPassportHttpConfiguration = {
   feature?: unknown;
   dependencies?: ReadDigitalDiscipleshipPassportDependencies;
+  runtime?: Pick<ReturnType<typeof createDisconnectedDiscipleshipRuntime>, "readPassport">;
 };
 
 // This unregistered adapter accepts only explicitly injected synthetic providers.
@@ -65,20 +67,21 @@ export function createDiscipleshipPassportHttpHandler(
       respond(401, { ok: false, error: "unauthorized" });
       return;
     }
-    if (!configuration.dependencies) {
+    const { runtime, dependencies } = configuration;
+    if ((!runtime && !dependencies) || (runtime && dependencies) || (runtime && typeof runtime.readPassport !== "function")) {
       respond(503, { ok: false, error: "unavailable" });
       return;
     }
 
     try {
       const visitorId = typeof request.params?.visitorId === "string" ? request.params.visitorId : "";
-      const passport = await readDigitalDiscipleshipPassport(
-        { accessToken: token, visitorId },
-        configuration.dependencies
-      );
+      const input = { accessToken: token, visitorId };
+      const passport = runtime ? await runtime.readPassport(input) : await readDigitalDiscipleshipPassport(input, dependencies!);
       respond(200, { ok: true, passport });
     } catch (error) {
-      if (error instanceof DigitalDiscipleshipPassportError && error.code === "ACCESS_DENIED") {
+      if (error instanceof DiscipleshipRuntimeError && error.code === "DISABLED") {
+        respond(404, { ok: false, error: "not_found" });
+      } else if ((error instanceof DigitalDiscipleshipPassportError || error instanceof DiscipleshipRuntimeError) && error.code === "ACCESS_DENIED") {
         respond(403, { ok: false, error: "unauthorized" });
       } else if (error instanceof DigitalDiscipleshipPassportError && error.code === "INVALID_INPUT") {
         respond(400, { ok: false, error: "invalid_input" });

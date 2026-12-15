@@ -13,7 +13,7 @@ import { assignMentor, type AssignMentorDependencies } from "../../src/services/
 import { readDigitalDiscipleshipPassport } from "../../src/services/discipleship/readDigitalDiscipleshipPassport";
 import { decideStageAdvancement, type DecideStageAdvancementDependencies, type StageAdvancementRequest } from "../../src/services/discipleship/decideStageAdvancement";
 import { DiscipleshipCompletionEvidenceStorageRepository, type CompletionEvidenceTable } from "../../src/repositories/discipleshipCompletionEvidenceRepository";
-import { verifyModuleCompletion, type VerifyModuleCompletionDependencies, type VerifyModuleCompletionRequest } from "../../src/services/discipleship/verifyModuleCompletion";
+import { verifyModuleCompletion, correctModuleCompletion, type CorrectModuleCompletionRequest, type VerifyModuleCompletionDependencies, type VerifyModuleCompletionRequest } from "../../src/services/discipleship/verifyModuleCompletion";
 import { completionRef, type ModuleIdentity } from "../../src/domain/discipleship/completionEvidence";
 import { fixture } from "../curriculum/syntheticCreationPathway";
 
@@ -116,7 +116,8 @@ async function main() {
     }]));
     let sourceReads = 0, enrollmentReads = 0, protectedReads = 0, writes = 0;
     const countedRepo = {
-      readVerified: async (v: typeof identity) => { protectedReads++; return writer.readVerified(v); },
+      readVerified: writer.readVerified.bind(writer),
+      readHistory: async (v: typeof identity) => { protectedReads++; return writer.readHistory(v); },
       createIfAbsent: async (v: Parameters<typeof writer.createIfAbsent>[0]) => { writes++; return writer.createIfAbsent(v); },
       readCompletionEvidence: writer.readCompletionEvidence.bind(writer)
     };
@@ -157,8 +158,8 @@ async function main() {
     assert.equal(sourceReads, beforeRetry);
     await assert.rejects(verifyModuleCompletion({ ...initial, requestId: "different-request" }, deps), /COMPLETION_CONFLICT/);
     await assert.rejects(verifyModuleCompletion(request(2, initial.requestId), deps), /RETRY_CONFLICT/);
-    assert.deepEqual(await progress.getForDecision(id, curriculum), { enrollment, revision: 0 });
-    console.log("[PASS] Restart readback, matching retry, request and module uniqueness, no progress write");
+    assert.deepEqual(await progress.getForDecision(id, curriculum), { enrollment, revision: 1 });
+    console.log("[PASS] Restart readback, matching retry, request and module uniqueness, shared revision and no stage change");
 
     step("CONCURRENT_AND_AMBIGUOUS_WRITES");
     // Both contenders are forced to reach the transaction before either writes.
@@ -168,6 +169,7 @@ async function main() {
       const gate = new Promise<void>(resolve => { release = resolve; });
       const wrap = (table: TableClient): CompletionEvidenceTable => ({
         listEntities: table.listEntities.bind(table),
+        getEntity: table.getEntity.bind(table), createEntity: table.createEntity.bind(table),
         submitTransaction: async (actions, options) => {
           if (++arrivals === 2) release();
           let timer: ReturnType<typeof setTimeout> | undefined;
@@ -196,6 +198,7 @@ async function main() {
     // A lost acknowledgement must not cause a second transaction.
     let attempts = 0;
     const lost = new DiscipleshipCompletionEvidenceStorageRepository({ listEntities: client.listEntities.bind(client),
+      getEntity: client.getEntity.bind(client), createEntity: client.createEntity.bind(client),
       submitTransaction: async (actions, options) => { attempts++; await client.submitTransaction(actions, options); throw new Error("SYNTHETIC_LOST_ACK"); }
     }, catalog);
     const recovered = await verifyModuleCompletion(request(7), { ...deps, repository: lost });
@@ -220,21 +223,80 @@ async function main() {
     assert.equal(before.cohortId, cohort.cohortId);
     assert.equal(before.mentorStaffId, mentor.staffId);
     const decisionDeps: DecideStageAdvancementDependencies = { ...common, enrollments: progress, readCompletionEvidence };
-    const approval: StageAdvancementRequest = { accessToken, ...identity, requestId: "explicit-stage-approval", expectedRevision: 0,
+    const approval: StageAdvancementRequest = { accessToken, ...identity, requestId: "explicit-stage-approval", expectedRevision: 5,
       expectedStageId: catalog.stages[0].stageId, proposedStageId: catalog.stages[1].stageId, outcome: "APPROVE" };
     await assert.rejects(decideStageAdvancement(approval, decisionDeps), /EVIDENCE_INSUFFICIENT/);
     const firstStage = catalog.modules.filter(m => m.stageId === catalog.stages[0].stageId);
     assert.ok(firstStage.some(m => m.week === 4));
     const priorVerified = await reader.readVerified(identity);
-    const completedTotal = priorVerified.length + firstStage.filter(m => !priorVerified.some(v => v.week === m.week)).length;
+    let completedTotal = priorVerified.length + firstStage.filter(m => !priorVerified.some(v => v.week === m.week)).length;
     for (const m of firstStage) {
       if (!(await reader.readVerified(identity)).some(v => v.week === m.week)) await verifyModuleCompletion(request(m.week), deps);
     }
-    assert.deepEqual(await progress.getForDecision(id, curriculum), { enrollment, revision: 0 });
+    assert.deepEqual(await progress.getForDecision(id, curriculum), { enrollment, revision: completedTotal });
     assert.equal((await passport()).totals.COMPLETED, completedTotal);
-    const decision = await decideStageAdvancement(approval, decisionDeps);
-    assert.equal(decision.created, true);
-    assert.deepEqual(await progress.getDecision(id, curriculum, approval.requestId), { decision: decision.decision, revisionAfter: 1 });
+    await assert.rejects(decideStageAdvancement(approval, decisionDeps), /STALE_REVISION/);
+    // Force a real transaction interleaving after the stage decision has read
+    // its head and evaluated evidence. A new completion changes the ETag and
+    // must roll back the entire stale stage approval, including its receipt.
+    const delayed = new StageAdvancementStorageRepository({
+      getEntity: independent.getEntity.bind(independent), createEntity: independent.createEntity.bind(independent),
+      submitTransaction: async (actions, options) => {
+        await verifyModuleCompletion(request(52), deps);
+        return independent.submitTransaction(actions, options);
+      }
+    }, catalog);
+    const raceApproval = { ...approval, requestId: "stale-after-evidence-change", expectedRevision: completedTotal };
+    await assert.rejects(decideStageAdvancement(raceApproval, { ...decisionDeps, enrollments: delayed }), /STALE_REVISION/);
+    assert.equal(await progress.getDecision(id, curriculum, raceApproval.requestId), null);
+    completedTotal++;
+    assert.deepEqual(await progress.getForDecision(id, curriculum), { enrollment, revision: completedTotal });
+    step("CORRECTION_WINS_APPROVAL_RACE");
+    let revision = completedTotal;
+    const currentRevision = async () => { const h = await progress.getForDecision(id,curriculum); assert.ok(h); return h.revision; };
+    const correctionDeps = { ...common, repository: writer };
+    const withdrawal = (week:number, evidenceRef:string, requestId:string, expectedRevision:number): CorrectModuleCompletionRequest => ({
+      ...identity, moduleId: catalog.modules[week-1].moduleId, week, accessToken, action:"withdraw", requestId,
+      targetEvidenceRef:evidenceRef, replacementEvidenceRef:null, reason:"verification_error", expectedRevision
+    });
+    const originalFour = (await reader.readVerified(identity)).find(v=>v.week===4)!;
+    assert.ok(originalFour);
+    const withdrawFour=withdrawal(4,originalFour.evidenceRef,"withdraw-four",revision);
+    for(const actor of [{...pastor,roleLabel:"Staff"},{...pastor,status:"inactive" as const},{...pastor,entraObjectId:null}]) {
+      let called=false;
+      await assert.rejects(correctModuleCompletion(withdrawFour,{...correctionDeps,authorization:{...common.authorization,readStaffDirectory:async()=>[actor]},repository:{correct:async v=>{called=true;return writer.correct(v);}}}),/ACCESS_DENIED/);
+      assert.equal(called,false);
+    }
+    const withdrawThenApprove=new StageAdvancementStorageRepository({getEntity:independent.getEntity.bind(independent),createEntity:independent.createEntity.bind(independent),
+      submitTransaction:async (actions,options)=>{ const w=await correctModuleCompletion(withdrawFour,correctionDeps);assert.equal(w.created,true);return independent.submitTransaction(actions,options); }},catalog);
+    const staleApproval={...approval,requestId:"stale-after-withdrawal",expectedRevision:revision};
+    await assert.rejects(decideStageAdvancement(staleApproval,{...decisionDeps,enrollments:withdrawThenApprove}),/STALE_REVISION/);
+    assert.equal(await progress.getDecision(id,curriculum,staleApproval.requestId),null);
+    assert.equal(await currentRevision(),++revision);
+    assert.equal((await passport()).totals.COMPLETED,completedTotal-1);
+    assert.deepEqual((await reader.readHistory(identity)).pendingReviewRefs,[]);
+    assert.deepEqual(await verifyModuleCompletion(request(4),deps),{created:false,completion:originalFour});
+    const replacementRequest=(week:number,name:string):VerifyModuleCompletionRequest=>({...request(week,name),supportingEvidenceRef:name+"-source"});
+    const reverify=async (week:number,name:string)=>{const r=replacementRequest(week,name); evidence.set(r.supportingEvidenceRef,{...evidence.get(`learning-${week}`)!,sourceRef:r.supportingEvidenceRef}); return verifyModuleCompletion(r,deps);};
+    const replacementFour=await reverify(4,"replace-four");
+    assert.notEqual(replacementFour.completion.evidenceRef,originalFour.evidenceRef);
+    assert.equal(await currentRevision(),++revision);
+    assert.equal((await passport()).totals.COMPLETED,completedTotal);
+    assert.deepEqual((await correctModuleCompletion(withdrawFour,correctionDeps)).correction,(await reader.readHistory(identity)).corrections.find(c=>c.requestId===withdrawFour.requestId));
+    console.log("[PASS] Correction commits before approval; real ETag rollback; original and replacement identities preserved");
+
+    step("APPROVAL_WINS_CORRECTION_RACE");
+    const freshApproval = { ...approval, expectedRevision: revision };
+    const withdrawOne=withdrawal(1,first.completion.evidenceRef,"withdraw-one",revision);
+    const approveThenWithdraw=new DiscipleshipCompletionEvidenceStorageRepository({listEntities:client.listEntities.bind(client),getEntity:client.getEntity.bind(client),createEntity:client.createEntity.bind(client),
+      submitTransaction:async(actions,options)=>{const d=await decideStageAdvancement(freshApproval,decisionDeps);assert.equal(d.created,true);return client.submitTransaction(actions,options);}},catalog);
+    await assert.rejects(correctModuleCompletion(withdrawOne,{...correctionDeps,repository:approveThenWithdraw}),/STALE_REVISION/);
+    const decision=await decideStageAdvancement(freshApproval,decisionDeps);
+    assert.equal(decision.created,false);
+    const originalApprovalRevision=++revision;
+    assert.equal(await currentRevision(),revision);
+    assert.ok(!(await reader.readHistory(identity)).corrections.some(c=>c.requestId===withdrawOne.requestId));
+    assert.deepEqual(await progress.getDecision(id,curriculum,approval.requestId),{decision:decision.decision,revisionAfter:originalApprovalRevision});
     const after = await passport();
     assert.equal(after.recordedEnrollmentWeek, catalog.stages[1].firstWeek);
     assert.equal(after.recordedEnrollmentStageId, catalog.stages[1].stageId);
@@ -245,28 +307,101 @@ async function main() {
     assert.deepEqual((await reader.readVerified(identity)).find(v => v.week === 1), first.completion);
     console.log("[PASS] Real Passport and explicit pastoral advancement consume durable evidence; relationships and history preserved");
 
+    step("HISTORICAL_REVIEW_AND_REPLACEMENT");
+    const retryWithdrawal={...withdrawOne,expectedRevision:revision};
+    let correctionAttempts=0;
+    const lostCorrection=new DiscipleshipCompletionEvidenceStorageRepository({listEntities:client.listEntities.bind(client),getEntity:client.getEntity.bind(client),createEntity:client.createEntity.bind(client),
+      submitTransaction:async(actions,options)=>{correctionAttempts++;await client.submitTransaction(actions,options);throw new Error("SYNTHETIC_LOST_CORRECTION_ACK");}},catalog);
+    const withdrawn=await correctModuleCompletion(retryWithdrawal,{...correctionDeps,repository:lostCorrection});
+    assert.equal(withdrawn.created,false);assert.equal(correctionAttempts,1);assert.equal(await currentRevision(),++revision);
+    assert.deepEqual(withdrawn.correction.affectedDecisionIds,[approval.requestId]);
+    assert.deepEqual((await reader.readHistory(identity)).pendingReviewRefs,[first.completion.evidenceRef]);
+    assert.equal((await passport()).totals.COMPLETED,completedTotal-1);
+    assert.equal((await passport()).recordedEnrollmentStageId,catalog.stages[1].stageId);
+    assert.deepEqual(await verifyModuleCompletion(initial,deps),{created:false,completion:first.completion});
+    await assert.rejects(correctModuleCompletion({...retryWithdrawal,reason:"incorrect_module"},correctionDeps),/RETRY_CONFLICT/);
+    await assert.rejects(correctModuleCompletion({...retryWithdrawal,requestId:"duplicate-withdrawal",expectedRevision:revision},correctionDeps),/CORRECTION_CONFLICT/);
+    const resolveReview=(ref:string):CorrectModuleCompletionRequest=>({...retryWithdrawal,action:"resolve",requestId:"resolve-one",expectedRevision:revision,replacementEvidenceRef:ref,reason:"replacement_reviewed"});
+    await assert.rejects(correctModuleCompletion(resolveReview("missing-replacement"),correctionDeps),/REVIEW_REQUIRES_VERIFIED_REPLACEMENT/);
+    await assert.rejects(verifyModuleCompletion({...initial,requestId:"reuse-withdrawn-source"},deps),/COMPLETION_CONFLICT/);
+    const replacementOne=await reverify(1,"replace-one");
+    assert.notEqual(replacementOne.completion.evidenceRef,first.completion.evidenceRef);assert.equal(await currentRevision(),++revision);
+    assert.deepEqual((await reader.readHistory(identity)).pendingReviewRefs,[first.completion.evidenceRef]);
+    const secondStage=catalog.modules.filter(m=>m.stageId===catalog.stages[1].stageId);
+    for(const m of secondStage) if(!(await reader.readVerified(identity)).some(v=>v.week===m.week)){await verifyModuleCompletion(request(m.week),deps);completedTotal++;revision++;}
+    const secondApproval:StageAdvancementRequest={...approval,requestId:"second-stage-approval",expectedRevision:revision,expectedStageId:catalog.stages[1].stageId,proposedStageId:catalog.stages[2].stageId};
+    await assert.rejects(decideStageAdvancement(secondApproval,decisionDeps),/PASTORAL_REVIEW_REQUIRED/);
+    assert.equal(await progress.getDecision(id,curriculum,secondApproval.requestId),null);
+    const resolutionIntent=resolveReview(replacementOne.completion.evidenceRef);
+    const resolution=await correctModuleCompletion(resolutionIntent,correctionDeps);
+    assert.equal(resolution.created,true);assert.equal(await currentRevision(),++revision);
+    assert.deepEqual((await reader.readHistory(identity)).pendingReviewRefs,[]);
+    assert.deepEqual(await correctModuleCompletion(resolutionIntent,correctionDeps),{created:false,correction:resolution.correction});
+    const laterApproval=await decideStageAdvancement({...secondApproval,expectedRevision:revision},decisionDeps);
+    assert.equal(laterApproval.created,true);assert.equal(await currentRevision(),++revision);
+    assert.deepEqual(await progress.getDecision(id,curriculum,approval.requestId),{decision:decision.decision,revisionAfter:originalApprovalRevision});
+    assert.deepEqual(await cohortReader.getMembership(id,curriculum),membership);assert.deepEqual(await mentorReader.get(id,curriculum),assignment);
+    assert.deepEqual((await reader.readHistory(identity)).records.find(v=>v.evidenceRef===first.completion.evidenceRef),first.completion);
+    // A later withdrawal of the replacement must reopen pastoral review rather
+    // than pretending the historical approval used the replacement directly.
+    const repeat=await correctModuleCompletion(withdrawal(1,replacementOne.completion.evidenceRef,"withdraw-replacement",revision),correctionDeps);
+    assert.deepEqual(repeat.correction.affectedDecisionIds,[approval.requestId]);assert.equal(await currentRevision(),++revision);completedTotal--;
+    assert.deepEqual((await reader.readHistory(identity)).pendingReviewRefs,[replacementOne.completion.evidenceRef]);
+    console.log("[PASS] Approval commits first; stale correction rolls back; lost acknowledgement; explicit review gate and historical replacement lineage preserved");
+    const lastModule=(await reader.readVerified(identity)).find(v=>v.week===52)!;
+    assert.ok(lastModule);
+    const concurrentCorrection=race();
+    const correctionRace=await Promise.allSettled([
+      correctModuleCompletion(withdrawal(52,lastModule.evidenceRef,"competing-withdraw-a",revision),{...correctionDeps,repository:concurrentCorrection.a}),
+      correctModuleCompletion(withdrawal(52,lastModule.evidenceRef,"competing-withdraw-b",revision),{...correctionDeps,repository:concurrentCorrection.b})]);
+    assert.equal(concurrentCorrection.count(),2);
+    assert.equal(correctionRace.filter(x=>x.status==="fulfilled").length,1);
+    assert.equal(await currentRevision(),++revision);completedTotal--;
+    assert.equal((await reader.readHistory(identity)).corrections.filter(c=>c.targetEvidenceRef===lastModule.evidenceRef).length,1);
+    console.log("[PASS] Concurrent competing withdrawals commit once");
+
     step("INCOMPLETE_AND_UNAVAILABLE_READS");
     // Corrupt only the temporary synthetic table. A missing receipt must not
     // silently make the corresponding learning activity outstanding.
-    const pk = key("completion", [id, curriculum, catalog.version]);
-    await client.deleteEntity(pk, "request-verify-1");
+    const pk = key("enrollment", [id, curriculum]);
+    const correctionReceipt = await client.getEntity(pk,"completion-request-resolve-one");
+    await client.deleteEntity(pk,"completion-request-resolve-one");
+    await assert.rejects(reader.readCompletionEvidence(identity),/COMPLETION_READ_UNAVAILABLE/);
+    await client.createEntity({partitionKey:pk,rowKey:"completion-request-resolve-one",schemaVersion:1,recordType:"correction-request",recordJson:correctionReceipt.recordJson as string});
+    const headBeforeCorruption=await client.getEntity(pk,"enrollment");
+    await client.updateEntity({partitionKey:pk,rowKey:"enrollment",pendingReviewRefsJson:"[]"},"Merge");
+    await assert.rejects(reader.readCompletionEvidence(identity),/COMPLETION_READ_UNAVAILABLE/);
+    await client.updateEntity({partitionKey:pk,rowKey:"enrollment",pendingReviewRefsJson:headBeforeCorruption.pendingReviewRefsJson as string},"Merge");
+    assert.deepEqual((await reader.readHistory(identity)).pendingReviewRefs,[replacementOne.completion.evidenceRef]);
+    console.log("[PASS] Missing correction receipts and inconsistent review gate fail closed");
+    const legacyKey = key("completion", [id, curriculum, catalog.version]);
+    await client.createEntity({ partitionKey: legacyKey, rowKey: "module-1", schemaVersion: 1,
+      recordType: "module-completion", recordJson: JSON.stringify(first.completion) });
+    await assert.rejects(reader.readCompletionEvidence(identity), /COMPLETION_READ_UNAVAILABLE/);
+    await assert.rejects(writer.createIfAbsent(first.completion), /COMPLETION_READ_UNAVAILABLE/);
+    assert.equal((await client.getEntity(legacyKey, "module-1")).recordJson, JSON.stringify(first.completion));
+    await client.deleteEntity(legacyKey, "module-1"); // isolated synthetic fixture only
+    console.log("[PASS] Incompatible previous layout fails closed without changing old records");
+    await client.deleteEntity(pk, "completion-request-verify-1");
     await assert.rejects(reader.readCompletionEvidence(identity), /COMPLETION_READ_UNAVAILABLE/);
     const unavailable = await passport();
     assert.equal(unavailable.totals.UNAVAILABLE, catalog.modules.length);
-    const later: StageAdvancementRequest = { ...approval, requestId: "blocked-later", expectedRevision: 1,
-      expectedStageId: catalog.stages[1].stageId, proposedStageId: catalog.stages[2].stageId };
+    const later: StageAdvancementRequest = { ...approval, requestId: "blocked-later", expectedRevision: revision,
+      expectedStageId: catalog.stages[2].stageId, proposedStageId: catalog.stages[3].stageId };
     await assert.rejects(decideStageAdvancement(later, decisionDeps), /EVIDENCE_UNAVAILABLE/);
     assert.equal(await progress.getDecision(id, curriculum, later.requestId), null);
-    assert.deepEqual(await progress.getDecision(id, curriculum, approval.requestId), { decision: decision.decision, revisionAfter: 1 });
+    assert.deepEqual(await progress.getDecision(id, curriculum, approval.requestId), { decision: decision.decision, revisionAfter: originalApprovalRevision });
     // Restore synthetic test fixture then corrupt the provenance; no production repair path.
-    const entity = await client.getEntity(pk, "module-1");
-    await client.createEntity({ partitionKey: pk, rowKey: "request-verify-1", recordType: "completion-request", schemaVersion: 1, recordJson: entity.recordJson });
+    const entity = await client.getEntity(pk, "completion-module-1");
+    await client.createEntity({ partitionKey: pk, rowKey: "completion-request-verify-1", recordType: "completion-request", schemaVersion: 1, recordJson: entity.recordJson, revisionAfter: entity.revisionAfter as number });
     assert.equal((await reader.readVerified(identity)).length, completedTotal);
-    await client.updateEntity({ partitionKey: pk, rowKey: "module-1", recordJson: "{}" }, "Merge");
+    await client.updateEntity({ partitionKey: pk, rowKey: "completion-module-1", recordJson: "{}" }, "Merge");
     await assert.rejects(reader.readCompletionEvidence(identity), /COMPLETION_READ_UNAVAILABLE/);
     const absentTable = TableClient.fromConnectionString(connection, `Absent${randomUUID().replace(/-/g, "")}`, { allowInsecureConnection: true });
     await assert.rejects(new DiscipleshipCompletionEvidenceStorageRepository(absentTable, catalog).readCompletionEvidence(identity), /COMPLETION_READ_UNAVAILABLE/);
     console.log("[PASS] Missing receipt, corrupt record and unavailable table fail closed; historical decision retained");
+    console.log("DURABLE_EVIDENCE_CORRECTION_AZURITE=PASS");
+    console.log("SHARED_ENROLLMENT_EVIDENCE_REVISION_AZURITE=PASS");
     console.log("DURABLE_COMPLETION_EVIDENCE_AZURITE=PASS");
   } finally { if (tableCreated) await client.deleteTable(); }
 }

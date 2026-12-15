@@ -15,7 +15,7 @@ import { decideStageAdvancement } from "./decideStageAdvancement";
 export type DiscipleshipCompositionDependencies = Readonly<
   Pick<EnrollParticipantDependencies, "verification" | "authorization" | "visitors" | "catalog" | "now"> &
   Pick<AssignMentorDependencies, "readMentorSuitability"> &
-  Pick<VerifyModuleCompletionDependencies, "readSupportingEvidence"> & { table: CompletionEvidenceTable; mentorWriteGuard?: (candidate: MentorAssignment, persist: () => Promise<"created" | "exists">) => Promise<"created" | "exists"> }
+  Pick<VerifyModuleCompletionDependencies, "readSupportingEvidence"> & { table: CompletionEvidenceTable; mentorWriteGuard?: (candidate: MentorAssignment) => Promise<"created" | "exists"> }
 >;
 
 /** Disconnected composition only. The trusted server supplies every dependency.
@@ -45,7 +45,7 @@ export function createDiscipleshipComposition(input: DiscipleshipCompositionDepe
   const completion = new DiscipleshipCompletionEvidenceStorageRepository(table, catalog, readSupportingEvidence);
   const mentorWriteGuard = input.mentorWriteGuard;
   const mentorWriter = { get: mentors.get.bind(mentors), createIfAbsent: (candidate: MentorAssignment) =>
-    mentorWriteGuard ? mentorWriteGuard(candidate, () => mentors.createIfAbsent(candidate)) : mentors.createIfAbsent(candidate) };
+    mentorWriteGuard ? mentorWriteGuard(candidate) : mentors.createIfAbsent(candidate) };
   const readCompletionEvidence = completion.readCompletionEvidence.bind(completion);
   const passportDeps = { ...common, enrollments, cohorts, mentors, readCompletionEvidence };
   const cohortDeps = { ...common, enrollments, repository: cohorts };

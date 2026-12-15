@@ -16,6 +16,7 @@ import { DiscipleshipCompletionEvidenceStorageRepository, type CompletionEvidenc
 import { verifyModuleCompletion, correctModuleCompletion, type CorrectModuleCompletionRequest, type VerifyModuleCompletionDependencies, type VerifyModuleCompletionRequest } from "../../src/services/discipleship/verifyModuleCompletion";
 import { completionRef, type ModuleIdentity } from "../../src/domain/discipleship/completionEvidence";
 import { fixture } from "../curriculum/syntheticCreationPathway";
+import { createTrustedDiscipleshipProviders } from "../../src/services/discipleship/createTrustedDiscipleshipProviders";
 import { createDiscipleshipComposition } from "../../src/services/discipleship/createDiscipleshipComposition";
 
 // Published Azurite development account only. No environment connection strings.
@@ -469,6 +470,118 @@ async function main() {
     assert.deepEqual(await state(), current);
     console.log("[PASS] One composed backend, canonical enrollment through advancement, correction, replacement, review resolution and restart; fresh Pastor authorization and unavailable state fail closed");
     console.log("DISCIPLESHIP_COMPOSITION_AZURITE=PASS");
+
+    step("DISCONNECTED_DURABLE_PROVIDERS");
+    const providerId="synthetic-provider-person", providerId2="synthetic-provider-person-2";
+    const providerIdentity={...identity,visitorId:providerId};
+    let catalogBytes:Uint8Array=bytes;
+    let loseApprovalAck=true, loseLearningAck=true;
+    let beforeProviderCommit:(()=>Promise<void>)|undefined;
+    let beforeMentorCommit:(()=>Promise<void>)|undefined;
+    let beforeMentorGuard:(()=>Promise<void>)|undefined;
+    let failMentorWrite=false;
+    const providerTable=new Proxy(makeClient(),{get(target,property){
+      const member=Reflect.get(target,property,target);
+      if(typeof member!=="function")return member;
+      if(property==="createEntity")return async (entity:{partitionKey:string;rowKey:string}&Record<string,unknown>)=>{
+        if(entity.recordType==="mentor-provider-guard"&&beforeMentorGuard){const fn=beforeMentorGuard;beforeMentorGuard=undefined;await fn();}
+        if(entity.recordType==="mentor-assignment"&&failMentorWrite)throw new Error("SYNTHETIC_UNCERTAIN_WRITE");
+        if(entity.recordType==="mentor-assignment"&&beforeMentorCommit){const fn=beforeMentorCommit;beforeMentorCommit=undefined;await fn();}
+        const result=await target.createEntity(entity);
+        if(entity.recordType==="mentor-suitability-approval"&&loseApprovalAck){loseApprovalAck=false;throw new Error("SYNTHETIC_LOST_ACK");}
+        if(entity.recordType==="learning-review"&&loseLearningAck){loseLearningAck=false;throw new Error("SYNTHETIC_LOST_ACK");}
+        return result;
+      };
+      if(property==="submitTransaction")return async (actions:Parameters<TableClient["submitTransaction"]>[0])=>{
+        const list=[...actions];
+        if(list.some(a=>a[0]==="create"&&(a[1] as {recordType?:unknown}).recordType==="module-completion")&&beforeProviderCommit){const fn=beforeProviderCommit;beforeProviderCommit=undefined;await fn();}
+        return target.submitTransaction(list);
+      };
+      return member.bind(target);
+    }});
+    const alternateMentor={...mentor,staffId:"synthetic-alternate-mentor"};
+    const uncertainMentor={...mentor,staffId:"synthetic-uncertain-mentor"};
+    const providerConfig={...common,table:providerTable,readCatalogBytes:async()=>catalogBytes,
+      trustedSha256:createHash("sha256").update(bytes).digest("hex"),ownerStaffIds:[pastor.staffId],
+      authorization:{...common.authorization,readStaffDirectory:async()=>[actor,leader,mentor,alternateMentor,uncertainMentor]},
+      visitors:{async getById(visitorId:string){return [providerId,providerId2].includes(visitorId)?{visitorId,name:"Fictional",createdAt:"",updatedAt:""}:null;}}};
+    const providers=await createTrustedDiscipleshipProviders(providerConfig);
+    const activationRequest={accessToken,requestId:"provider-activate",decision:"approved_for_operational_use" as const,curriculumId:catalog.curriculumId,curriculumVersion:catalog.version,sourceSha256:providerConfig.trustedSha256};
+    await assert.rejects(providers.compose(accessToken),/ACTIVATION_REQUIRED/);
+    const nonOwner=await createTrustedDiscipleshipProviders({...providerConfig,ownerStaffIds:[leader.staffId]});
+    await assert.rejects(nonOwner.approveCurriculum(activationRequest),/ACCESS_DENIED/);
+    actor={...pastor,status:"inactive"};await assert.rejects(providers.approveCurriculum(activationRequest),/ACCESS_DENIED/);actor=pastor;
+    await assert.rejects(providers.approveCurriculum({...activationRequest,sourceSha256:"0".repeat(64)}),/ACTIVATION_INVALID/);
+    await assert.rejects(providers.approveCurriculum({...activationRequest,decision:"editorial_approved" as typeof activationRequest.decision}),/ACTIVATION_INVALID/);
+    assert.equal((await providers.approveCurriculum(activationRequest)).created,true);
+    assert.equal((await providers.approveCurriculum(activationRequest)).created,false);
+    await assert.rejects(providers.approveCurriculum({...activationRequest,requestId:"other-activation"}),/PROVIDER_WRITE_UNCONFIRMED/);
+    catalogBytes=Buffer.from("changed");await assert.rejects(providers.compose(accessToken));catalogBytes=bytes;
+    const durable=await providers.compose(accessToken);
+    for(const visitorId of [providerId,providerId2])await durable.enroll({accessToken,visitorId,requestId:`enroll-${visitorId}`,participationAgreed:true});
+    const providerState=()=>durable.readPastoralState({accessToken,visitorId:providerId});
+    const review=(week:number,requestId:string)=>({...providerIdentity,moduleId:catalog.modules[week-1].moduleId,week,accessToken,requestId,basis:"pastor_observed_learning" as const,observation:"Fictional participant demonstrated the module's central truth."});
+    const verificationFor=(r:ReturnType<typeof review>,ref:string,requestId:string):VerifyModuleCompletionRequest=>({...providerIdentity,moduleId:r.moduleId,week:r.week,accessToken,requestId,supportingEvidenceRef:ref,attestation:"reviewed_module_completion"});
+    const review1=review(1,"learning-review-one");
+    await assert.rejects(providers.recordLearningReview({...review1,basis:"attendance" as typeof review1.basis}));
+    await assert.rejects(providers.recordLearningReview({...review1,reviewer:pastor.staffId} as typeof review1));
+    actor={...pastor,roleLabel:"Staff"};await assert.rejects(providers.recordLearningReview(review1),/ACCESS_DENIED/);actor=pastor;
+    await assert.rejects(durable.verifyCompletion(verificationFor(review1,"caller-invented-source","bad-verification")),/SUPPORTING_EVIDENCE_UNAVAILABLE/);
+    const saved1=await providers.recordLearningReview(review1);assert.equal(saved1.created,false); // recovered lost acknowledgement
+    assert.deepEqual(await providers.recordLearningReview(review1),{created:false,sourceRef:saved1.sourceRef});
+    await assert.rejects(providers.recordLearningReview({...review1,observation:"A different fictional observation."}),/PROVIDER_WRITE_UNCONFIRMED/);
+    await assert.rejects(providers.recordLearningReview({...review(2,review1.requestId)}),/PROVIDER_WRITE_UNCONFIRMED/);
+    const withdrawRequest={...providerIdentity,moduleId:review1.moduleId,week:1,accessToken,sourceRef:saved1.sourceRef,requestId:"withdraw-unused-one",expectedRevision:0};
+    beforeProviderCommit=async()=>{assert.equal((await providers.withdrawUnusedLearningReview(withdrawRequest)).created,true);};
+    await assert.rejects(durable.verifyCompletion(verificationFor(review1,saved1.sourceRef,"racing-verification")));
+    assert.equal((await providerState()).enrollmentRevision,1);
+    assert.equal((await providerState()).passport.totals.COMPLETED,0);
+    assert.equal((await providers.withdrawUnusedLearningReview(withdrawRequest)).created,false);
+    await assert.rejects(durable.verifyCompletion(verificationFor(review1,saved1.sourceRef,"withdrawn-verification")),/SUPPORTING_EVIDENCE_UNAVAILABLE/);
+    const review2=review(1,"learning-review-two"),saved2=await providers.recordLearningReview(review2);
+    const verified2=await durable.verifyCompletion(verificationFor(review2,saved2.sourceRef,"provider-verified"));assert.equal(verified2.created,true);
+    await assert.rejects(providers.withdrawUnusedLearningReview({...withdrawRequest,sourceRef:saved2.sourceRef,requestId:"withdraw-used",expectedRevision:2}),/USE_EXISTING_COMPLETION_CORRECTION/);
+    const providerCorrection={...withdrawal(1,verified2.completion.evidenceRef,"provider-correction",2),...providerIdentity};
+    assert.equal((await durable.correctCompletion(providerCorrection)).created,true);
+    await assert.rejects(durable.verifyCompletion(verificationFor(review2,saved2.sourceRef,"reuse-used-source")));
+    const replacementReview=review(1,"provider-replacement"),replacementSource=await providers.recordLearningReview(replacementReview);
+    assert.equal((await durable.verifyCompletion(verificationFor(replacementReview,replacementSource.sourceRef,"provider-replacement-verification"))).created,true);
+    for(const m of firstStageModules.slice(1)){const r=review(m.week,`provider-learning-${m.week}`),s=await providers.recordLearningReview(r);assert.equal((await durable.verifyCompletion(verificationFor(r,s.sourceRef,`provider-verify-${m.week}`))).created,true);}
+    const beforeAdvance=await providerState();assert.equal(beforeAdvance.passport.totals.COMPLETED,firstStageModules.length);
+    const providerAdvance={...advanceInput,...providerIdentity,requestId:"provider-stage-approval",expectedRevision:beforeAdvance.enrollmentRevision};
+    assert.equal((await durable.decideAdvancement(providerAdvance)).created,true);
+    const approvalInput={accessToken,mentorStaffId:mentor.staffId,requestId:"provider-mentor-approval",basis:"pastor_reviewed_suitability" as const};
+    await assert.rejects(durable.assignMentor({...mentorInput,visitorId:providerId,requestId:"before-approval"}),/MENTOR_UNSUITABLE/);
+    const suitability=await providers.approveMentor(approvalInput);assert.equal(suitability.created,false); // matching lost acknowledgement
+    assert.deepEqual(await providers.approveMentor(approvalInput),suitability);
+    await assert.rejects(providers.approveMentor({...approvalInput,requestId:"conflicting-approval"}),/RETRY_CONFLICT/);
+    const mentorWithdraw={accessToken,mentorStaffId:mentor.staffId,evidenceRef:suitability.record.evidenceRef,requestId:"provider-mentor-withdraw"};
+    beforeMentorCommit=async()=>{await assert.rejects(providers.withdrawMentor(mentorWithdraw),/MENTOR_PROVIDER_BUSY/);};
+    const durableAssignment=await durable.assignMentor({...mentorInput,visitorId:providerId,requestId:"provider-mentor-assign"});assert.equal(durableAssignment.created,true);
+    assert.equal((await providers.withdrawMentor(mentorWithdraw)).created,true);
+    assert.equal((await providers.withdrawMentor(mentorWithdraw)).created,false);
+    await assert.rejects(durable.assignMentor({...mentorInput,visitorId:providerId2,requestId:"after-withdrawal"}),/MENTOR_UNSUITABLE/);
+    assert.deepEqual(await mentors.get(providerId,curriculum),durableAssignment.assignment);
+    const restartedProviders=await createTrustedDiscipleshipProviders({...providerConfig,table:makeClient()});
+    // Withdrawal wins after initial suitability read but before write guard.
+    const alt=await providers.approveMentor({...approvalInput,mentorStaffId:alternateMentor.staffId,requestId:"alternate-approval"});
+    beforeMentorGuard=async()=>{assert.equal((await restartedProviders.withdrawMentor({...mentorWithdraw,mentorStaffId:alternateMentor.staffId,evidenceRef:alt.record.evidenceRef,requestId:"alternate-withdrawal"})).created,true);};
+    await assert.rejects(durable.assignMentor({...mentorInput,visitorId:providerId2,mentorStaffId:alternateMentor.staffId,requestId:"withdrawal-wins"}));
+    assert.equal(await mentors.get(providerId2,curriculum),null);
+    // Unknown write outcome must retain the guard across process restart.
+    const uncertain=await providers.approveMentor({...approvalInput,mentorStaffId:uncertainMentor.staffId,requestId:"uncertain-approval"});
+    failMentorWrite=true;
+    await assert.rejects(durable.assignMentor({...mentorInput,visitorId:providerId2,mentorStaffId:uncertainMentor.staffId,requestId:"uncertain-assignment"}));
+    failMentorWrite=false;
+    await assert.rejects(restartedProviders.withdrawMentor({...mentorWithdraw,mentorStaffId:uncertainMentor.staffId,evidenceRef:uncertain.record.evidenceRef,requestId:"uncertain-withdrawal"}),/MENTOR_PROVIDER_BUSY/);
+    assert.equal(await mentors.get(providerId2,curriculum),null);
+    const restartedDurable=await restartedProviders.compose(accessToken);
+    assert.deepEqual(await restartedDurable.readPastoralState({accessToken,visitorId:providerId}),await providerState());
+    assert.equal((await providerState()).passport.mentorStaffId,mentor.staffId);
+    assert.equal((await providerState()).passport.recordedEnrollmentStageId,catalog.stages[1].stageId);
+    assert.ok(!JSON.stringify(await providerState()).includes(review1.observation));
+    console.log("[PASS] Durable owner approval, learning review and invalidation race, existing correction, replacement, advancement, mentor withdrawal race and restart");
+    console.log("DISCIPLESHIP_TRUSTED_PROVIDERS_AZURITE=PASS");
 
     step("INCOMPLETE_AND_UNAVAILABLE_READS");
     // Corrupt only the temporary synthetic table. A missing receipt must not

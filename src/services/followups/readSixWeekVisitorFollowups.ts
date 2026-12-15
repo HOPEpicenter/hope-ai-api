@@ -1,6 +1,7 @@
 import {
   projectSixWeekVisitorFollowup,
   projectSixWeekVisitorFollowups,
+  normalizeSixWeekAsOf,
   type SixWeekVisitorFollowupPlan
 } from "../../domain/followups/projectSixWeekVisitorFollowup";
 import { SixWeekFollowupEventsRepository } from "../../repositories/sixWeekFollowupEventsRepository";
@@ -112,19 +113,7 @@ export function mayReadSixWeekPlan(
   }).allowed;
 }
 
-function normalizeAsOf(value?: string): string {
-  const normalized = String(value ?? "").trim();
-
-  if (!normalized) return new Date().toISOString();
-
-  const parsed = new Date(normalized);
-
-  if (Number.isNaN(parsed.getTime())) {
-    throw new Error("asOf must be a valid ISO date or timestamp");
-  }
-
-  return parsed.toISOString();
-}
+const normalizeAsOf = normalizeSixWeekAsOf;
 
 export async function readSixWeekVisitorFollowup(
   visitorId: string,

@@ -147,7 +147,7 @@ reconstruct, verify, or authorize recreation of missing historical Care data.
 ## Projection Rules
 
 - Exactly six task definitions are backend-owned.
-- A task is `due` on its due date and `overdue` after that date.
+- A task is `due` throughout its due date in America/New_York and `overdue` after local midnight. Date-only asOf queries represent the local ministry calendar date. Existing due dates remain unchanged.
 - Completed and skipped dispositions take precedence over calendar state.
 - Pausing prevents task outcomes until the plan resumes.
 - Cancellation ends the plan and preserves the reason.

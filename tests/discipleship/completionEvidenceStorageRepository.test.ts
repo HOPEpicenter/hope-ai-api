@@ -16,6 +16,7 @@ import { DiscipleshipCompletionEvidenceStorageRepository, type CompletionEvidenc
 import { verifyModuleCompletion, correctModuleCompletion, type CorrectModuleCompletionRequest, type VerifyModuleCompletionDependencies, type VerifyModuleCompletionRequest } from "../../src/services/discipleship/verifyModuleCompletion";
 import { completionRef, type ModuleIdentity } from "../../src/domain/discipleship/completionEvidence";
 import { fixture } from "../curriculum/syntheticCreationPathway";
+import { createDiscipleshipComposition } from "../../src/services/discipleship/createDiscipleshipComposition";
 
 // Published Azurite development account only. No environment connection strings.
 if (process.env.HOPE_ASSIGNMENT_AZURITE_TABLE_PORT !== "11002") throw new Error("LOCAL_AZURITE_REQUIRED");
@@ -359,6 +360,115 @@ async function main() {
     assert.equal(await currentRevision(),++revision);completedTotal--;
     assert.equal((await reader.readHistory(identity)).corrections.filter(c=>c.targetEvidenceRef===lastModule.evidenceRef).length,1);
     console.log("[PASS] Concurrent competing withdrawals commit once");
+
+    step("DISCONNECTED_COMPOSED_MINISTRY_WORKFLOW");
+    const composedId = "synthetic-composed-person";
+    const composedIdentity = { ...identity, visitorId: composedId };
+    let actor = pastor, tableCalls = 0, visitorCalls = 0, learningCalls = 0, failEvidenceRead = false;
+    const composedTable = new Proxy(makeClient(), { get(target, property) {
+      const member = Reflect.get(target, property, target);
+      if (typeof member !== "function") return member;
+      return (...args: unknown[]) => {
+        if (["createEntity", "getEntity", "listEntities", "submitTransaction"].includes(String(property))) tableCalls++;
+        if (failEvidenceRead && property === "listEntities") throw new Error("SYNTHETIC_READ_FAILURE");
+        return Reflect.apply(member, target, args);
+      };
+    } });
+    const composedConfig = { ...common, table: composedTable,
+      authorization: { ...common.authorization, readStaffDirectory: async () => [actor, leader, mentor] },
+      visitors: { async getById(visitorId: string) { visitorCalls++; return visitorId === composedId ? { visitorId, name: "Fictional", createdAt: "", updatedAt: "" } : null; } },
+      readMentorSuitability: mentorDeps.readMentorSuitability,
+      readSupportingEvidence: async (_identity: ModuleIdentity, ref: string) => {
+        learningCalls++;
+        const match = /^composed-learning-(\d+)(?:-replacement)?$/.exec(ref);
+        if (!match) return undefined;
+        const m = catalog.modules[Number(match[1])-1];
+        return m ? { ...composedIdentity, moduleId: m.moduleId, week: m.week, kind: "module_learning_evidence", sourceRef: ref, recordedAt: timestamp } : undefined;
+      }
+    };
+    const composed = createDiscipleshipComposition(composedConfig);
+    assert.throws(() => createDiscipleshipComposition({ ...composedConfig, catalog: structuredClone(catalog) }));
+    assert.throws(() => createDiscipleshipComposition({ ...composedConfig, table: {} as CompletionEvidenceTable }), /DISCIPLESHIP_COMPOSITION_INVALID/);
+    assert.equal(tableCalls + visitorCalls + learningCalls, 0);
+    const enrollInput = { accessToken, visitorId: composedId, requestId: "composed-enroll", participationAgreed: true };
+    const stateInput = { accessToken, visitorId: composedId };
+    const composedRequest = (week: number, replacement = false): VerifyModuleCompletionRequest => ({ ...composedIdentity, accessToken,
+      moduleId: catalog.modules[week-1].moduleId, week, requestId: `composed-verify-${week}${replacement ? "-replacement" : ""}`,
+      supportingEvidenceRef: `composed-learning-${week}${replacement ? "-replacement" : ""}`, attestation: "reviewed_module_completion" });
+    for (const denied of [{ ...pastor, status: "inactive" as const }, { ...pastor, roleLabel: "Staff" }, { ...pastor, entraObjectId: null }]) {
+      actor = denied;
+      await assert.rejects(composed.enroll(enrollInput), /ACCESS_DENIED/);
+      await assert.rejects(composed.readPastoralState(stateInput), /ACCESS_DENIED/);
+      await assert.rejects(composed.verifyCompletion(composedRequest(1)), /ACCESS_DENIED/);
+      assert.equal(tableCalls + visitorCalls + learningCalls, 0);
+    }
+    actor = pastor;
+    assert.equal((await composed.enroll(enrollInput)).created, true);
+    assert.equal((await composed.enroll(enrollInput)).created, false);
+    const composedCohort = await composed.createCohort({ ...cohortInput, cohortId: "composed-cohort", requestId: "composed-cohort-create" });
+    assert.equal(composedCohort.created, true);
+    assert.equal((await composed.assignCohort({ ...memberInput, visitorId: composedId, cohortId: composedCohort.cohort.cohortId, requestId: "composed-membership" })).created, true);
+    assert.equal((await composed.assignMentor({ ...mentorInput, visitorId: composedId, requestId: "composed-mentor" })).created, true);
+    const state = () => composed.readPastoralState(stateInput);
+    let current = await state();
+    assert.equal(current.enrollmentRevision, 0);
+    assert.equal(current.pastoralReviewRequired, false);
+    assert.equal(current.passport.cohortId, "composed-cohort");
+    assert.equal(current.passport.mentorStaffId, mentor.staffId);
+    assert.equal(current.passport.totals.COMPLETED, 0);
+    assert.deepEqual(Object.keys(current).sort(), ["enrollmentRevision", "passport", "pastoralReviewRequired"]);
+    await assert.rejects(composed.verifyCompletion({ ...composedRequest(1), curriculumVersion: "99.0.0" }));
+    await assert.rejects(composed.verifyCompletion({ ...composedRequest(1), supportingEvidenceRef: "attendance-only" }), /SUPPORTING_EVIDENCE_UNAVAILABLE/);
+    const firstStageModules = catalog.modules.filter(m => m.stageId === catalog.stages[0].stageId);
+    const firstComposed = await composed.verifyCompletion(composedRequest(1));
+    assert.equal(firstComposed.created, true);
+    for (const m of firstStageModules.slice(1)) assert.equal((await composed.verifyCompletion(composedRequest(m.week))).created, true);
+    current = await state();
+    assert.equal(current.enrollmentRevision, firstStageModules.length);
+    assert.equal(current.passport.recordedEnrollmentStageId, catalog.stages[0].stageId);
+    assert.deepEqual(await composed.readPassport(stateInput), current.passport);
+    const advanceInput: StageAdvancementRequest = { ...approval, ...composedIdentity, requestId: "composed-approval", expectedRevision: current.enrollmentRevision };
+    const advanced = await composed.decideAdvancement(advanceInput);
+    assert.equal(advanced.created, true);
+    current = await state();
+    assert.equal(current.passport.recordedEnrollmentStageId, catalog.stages[1].stageId);
+    const correction: CorrectModuleCompletionRequest = { ...withdrawal(1, firstComposed.completion.evidenceRef, "composed-withdraw", current.enrollmentRevision), ...composedIdentity };
+    const withdrawnComposed = await composed.correctCompletion(correction);
+    assert.equal(withdrawnComposed.created, true);
+    assert.deepEqual(withdrawnComposed.correction.affectedDecisionIds, [advanceInput.requestId]);
+    current = await state();
+    assert.equal(current.pastoralReviewRequired, true);
+    assert.equal(current.passport.totals.COMPLETED, firstStageModules.length - 1);
+    assert.equal(current.passport.recordedEnrollmentStageId, catalog.stages[1].stageId);
+    assert.deepEqual(await composed.decideAdvancement(advanceInput), { created: false, decision: advanced.decision });
+    const replacementComposed = await composed.verifyCompletion(composedRequest(1, true));
+    assert.notEqual(replacementComposed.completion.evidenceRef, firstComposed.completion.evidenceRef);
+    for (const m of catalog.modules.filter(m => m.stageId === catalog.stages[1].stageId)) await composed.verifyCompletion(composedRequest(m.week));
+    current = await state();
+    assert.equal(current.pastoralReviewRequired, true);
+    const nextApproval: StageAdvancementRequest = { ...advanceInput, requestId: "composed-next-approval", expectedRevision: current.enrollmentRevision,
+      expectedStageId: catalog.stages[1].stageId, proposedStageId: catalog.stages[2].stageId };
+    await assert.rejects(composed.decideAdvancement(nextApproval), /PASTORAL_REVIEW_REQUIRED/);
+    const resolutionComposed = await composed.correctCompletion({ ...correction, action: "resolve", requestId: "composed-resolution",
+      expectedRevision: current.enrollmentRevision, reason: "replacement_reviewed", replacementEvidenceRef: replacementComposed.completion.evidenceRef });
+    assert.equal(resolutionComposed.created, true);
+    current = await state();
+    assert.equal(current.pastoralReviewRequired, false);
+    assert.equal((await composed.decideAdvancement({ ...nextApproval, expectedRevision: current.enrollmentRevision })).created, true);
+    current = await state();
+    assert.equal(current.passport.recordedEnrollmentStageId, catalog.stages[2].stageId);
+    assert.equal(current.passport.cohortId, "composed-cohort");
+    assert.equal(current.passport.mentorStaffId, mentor.staffId);
+    assert.deepEqual(await composed.verifyCompletion(composedRequest(1)), { created: false, completion: firstComposed.completion });
+    assert.deepEqual(await composed.correctCompletion(correction), { created: false, correction: withdrawnComposed.correction });
+    const restarted = createDiscipleshipComposition({ ...composedConfig, table: makeClient() });
+    assert.deepEqual(await restarted.readPastoralState(stateInput), current);
+    failEvidenceRead = true;
+    await assert.rejects(state(), /PASTORAL_STATE_UNAVAILABLE/);
+    failEvidenceRead = false;
+    assert.deepEqual(await state(), current);
+    console.log("[PASS] One composed backend, canonical enrollment through advancement, correction, replacement, review resolution and restart; fresh Pastor authorization and unavailable state fail closed");
+    console.log("DISCIPLESHIP_COMPOSITION_AZURITE=PASS");
 
     step("INCOMPLETE_AND_UNAVAILABLE_READS");
     // Corrupt only the temporary synthetic table. A missing receipt must not

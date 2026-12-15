@@ -8,7 +8,7 @@ import { enrollmentMatchesCatalog, isStageDecisionForCatalog, type StageDecision
 const HEAD_ROW = "enrollment";
 const MAX_JSON_BYTES = 16384;
 
-function partitionKey(visitorId: string, curriculumId: string): string {
+export function enrollmentPartitionKey(visitorId: string, curriculumId: string): string {
   if (!validEnrollmentIdentifier(visitorId) || typeof curriculumId !== "string" ||
       !curriculumId.length || curriculumId.trim() !== curriculumId) {
     throw new Error("INVALID_ENROLLMENT_IDENTITY");
@@ -31,6 +31,26 @@ function canonicalRecord(value: unknown): ParticipantEnrollment {
     throw new Error("ENROLLMENT_RECORD_TOO_LARGE");
   }
   return record;
+}
+
+/** Build the same conditional enrollment head update for all authoritative mutations. */
+function canonicalPendingReviews(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length > 256 || value.some(x => !validEnrollmentIdentifier(x)) ||
+      new Set(value).size !== value.length || JSON.stringify(value) !== JSON.stringify([...value].sort())) {
+    throw new Error("INVALID_PENDING_EVIDENCE_REVIEWS");
+  }
+  return [...value];
+}
+
+export function enrollmentRevisionAction(enrollment: ParticipantEnrollment, revisionAfter: number, etag: string,
+    pendingReviewRefs: readonly string[] = []): TransactionAction {
+  if (!Number.isSafeInteger(revisionAfter) || revisionAfter < 1 ||
+      typeof etag !== "string" || !etag.length || etag === "*") throw new Error("INVALID_ENROLLMENT_REVISION");
+  const record = canonicalRecord(enrollment);
+  return ["update", { partitionKey: enrollmentPartitionKey(record.visitorId, record.curriculumId),
+    rowKey: HEAD_ROW, schemaVersion: 1, revision: revisionAfter, visitorId: record.visitorId,
+    curriculumId: record.curriculumId, enrollmentJson: JSON.stringify(record),
+    pendingReviewRefsJson: JSON.stringify(canonicalPendingReviews(pendingReviewRefs)) }, "Replace", { etag }];
 }
 
 function storageError(error: unknown): { status: unknown; code: unknown } {
@@ -59,7 +79,7 @@ export class ParticipantEnrollmentStorageRepository implements ParticipantEnroll
     if (record.week !== 1 || record.stageId !== record.initialStageId) {
       throw new Error("INVALID_INITIAL_ENROLLMENT");
     }
-    const key = partitionKey(record.visitorId, record.curriculumId);
+    const key = enrollmentPartitionKey(record.visitorId, record.curriculumId);
     try {
       await this.table.createEntity({
         partitionKey: key, rowKey: HEAD_ROW, schemaVersion: 1, revision: 0,
@@ -80,8 +100,9 @@ export class ParticipantEnrollmentStorageRepository implements ParticipantEnroll
     return head === null ? null : head.enrollment;
   }
 
-  protected async readHead(visitorId: string, curriculumId: string) {
-    const key = partitionKey(visitorId, curriculumId);
+  /** Internal shared persistence boundary. Never expose the ETag to a caller. */
+  async readHead(visitorId: string, curriculumId: string) {
+    const key = enrollmentPartitionKey(visitorId, curriculumId);
     let entity;
     try {
       entity = await this.table.getEntity(key, HEAD_ROW);
@@ -105,7 +126,10 @@ export class ParticipantEnrollmentStorageRepository implements ParticipantEnroll
           (entity.revision === 0 && (record.week !== 1 || record.stageId !== record.initialStageId))) {
         throw new Error("INVALID_STORED_ENROLLMENT");
       }
-      return { enrollment: record, revision: entity.revision, etag: entity.etag };
+      const pendingReviewRefs = entity.pendingReviewRefsJson === undefined ? [] :
+        canonicalPendingReviews(JSON.parse(typeof entity.pendingReviewRefsJson === "string" ? entity.pendingReviewRefsJson : "null"));
+      if (entity.pendingReviewRefsJson !== undefined && JSON.stringify(pendingReviewRefs) !== entity.pendingReviewRefsJson) throw new Error("INVALID_REVIEW_HEAD");
+      return { enrollment: record, revision: entity.revision, etag: entity.etag, pendingReviewRefs };
     } catch {
       throw new Error("INVALID_STORED_ENROLLMENT");
     }
@@ -152,7 +176,7 @@ export class StageAdvancementStorageRepository extends ParticipantEnrollmentStor
         typeof head.etag !== "string" || !head.etag.length || head.etag === "*") {
       throw new Error("INVALID_DECISION_HEAD");
     }
-    return { enrollment: head.enrollment, revision: head.revision, etag: head.etag };
+    return { enrollment: head.enrollment, revision: head.revision, etag: head.etag, pendingReviewRefs: head.pendingReviewRefs };
   }
 
   async getForDecision(visitorId: string, curriculumId: string): Promise<{ enrollment: ParticipantEnrollment; revision: number } | null> {
@@ -162,7 +186,7 @@ export class StageAdvancementStorageRepository extends ParticipantEnrollmentStor
 
   async getDecision(visitorId: string, curriculumId: string, requestId: string): Promise<StageDecisionReceipt | null> {
     if (curriculumId !== this.catalog.curriculumId) throw new Error("INVALID_DECISION_IDENTITY");
-    const key = partitionKey(visitorId, curriculumId), row = decisionRow(requestId);
+    const key = enrollmentPartitionKey(visitorId, curriculumId), row = decisionRow(requestId);
     let entity;
     try { entity = await this.transactions.getEntity(key, row); }
     catch (error) {
@@ -194,11 +218,11 @@ export class StageAdvancementStorageRepository extends ParticipantEnrollmentStor
     return { decision, revisionAfter };
   }
 
-  async recordDecision(value: StageDecision): Promise<"recorded" | "exists" | "stale" | "missing" | "uncertain"> {
+  async recordDecision(value: StageDecision): Promise<"recorded" | "exists" | "stale" | "missing" | "uncertain" | "review_required"> {
     // Snapshot before any await. Domain validation does not establish authorization.
     const decision = canonicalDecision(value, this.catalog);
     const { visitorId, curriculumId, requestId } = decision;
-    const key = partitionKey(visitorId, curriculumId), row = decisionRow(requestId);
+    const key = enrollmentPartitionKey(visitorId, curriculumId), row = decisionRow(requestId);
     if (await this.getDecision(visitorId, curriculumId, requestId)) return "exists";
     const head = await this.decisionHead(visitorId, curriculumId);
     if (!head) return "missing";
@@ -207,6 +231,9 @@ export class StageAdvancementStorageRepository extends ParticipantEnrollmentStor
       // A concurrent matching request may have committed between the point reads.
       return await this.getDecision(visitorId, curriculumId, requestId) ? "exists" : "stale";
     }
+    if (decision.outcome === "APPROVE" && head.pendingReviewRefs.length > 0) {
+      return await this.getDecision(visitorId, curriculumId, requestId) ? "exists" : "review_required";
+    }
     const revisionAfter = head.revision + 1;
     const enrollment = canonicalRecord(decision.outcome === "APPROVE" ? {
       ...head.enrollment, stageId: decision.proposedStageId, week: decision.proposedWeek
@@ -214,8 +241,7 @@ export class StageAdvancementStorageRepository extends ParticipantEnrollmentStor
     const actions: TransactionAction[] = [
       ["create", { partitionKey: key, rowKey: row, schemaVersion: 1, recordType: "stage-decision",
         visitorId, curriculumId, requestId, revisionAfter, decisionJson: JSON.stringify(decision) }],
-      ["update", { partitionKey: key, rowKey: HEAD_ROW, schemaVersion: 1, revision: revisionAfter,
-        visitorId, curriculumId, enrollmentJson: JSON.stringify(enrollment) }, "Replace", { etag: head.etag }]
+      enrollmentRevisionAction(enrollment, revisionAfter, head.etag, head.pendingReviewRefs)
     ];
     try {
       await this.transactions.submitTransaction(actions);

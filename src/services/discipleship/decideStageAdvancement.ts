@@ -38,7 +38,7 @@ export type StageAdvancementRequest = {
 
 type StageAdvancementErrorCode = "ACCESS_DENIED" | "INVALID_INPUT" | "INVALID_CURRICULUM" |
   "ENROLLMENT_UNAVAILABLE" | "CURRICULUM_MISMATCH" | "INVALID_TRANSITION" | "STALE_REVISION" |
-  "EVIDENCE_UNAVAILABLE" | "EVIDENCE_INSUFFICIENT" | "RETRY_CONFLICT" | "UNAVAILABLE";
+  "EVIDENCE_UNAVAILABLE" | "EVIDENCE_INSUFFICIENT" | "RETRY_CONFLICT" | "UNAVAILABLE" | "PASTORAL_REVIEW_REQUIRED";
 
 export class StageAdvancementError extends Error {
   constructor(readonly code: StageAdvancementErrorCode) {
@@ -204,13 +204,14 @@ export async function decideStageAdvancement(
     }
     throw new StageAdvancementError("UNAVAILABLE");
   }
-  let result: "recorded" | "exists" | "stale" | "missing" | "uncertain";
+  let result: "recorded" | "exists" | "stale" | "missing" | "uncertain" | "review_required";
   try {
     result = await dependencies.enrollments.recordDecision(decision);
   } catch {
     result = "uncertain";
   }
   if (result === "recorded") return { created: true, decision };
+  if (result === "review_required") throw new StageAdvancementError("PASTORAL_REVIEW_REQUIRED");
   if (result === "stale") throw new StageAdvancementError("STALE_REVISION");
   if (result !== "exists" && result !== "uncertain") throw new StageAdvancementError("UNAVAILABLE");
   return {

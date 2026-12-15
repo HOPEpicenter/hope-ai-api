@@ -11,7 +11,7 @@ export type StageDecisionReceipt = Readonly<{ decision: StageDecision; revisionA
 export interface StageAdvancementEnrollmentRepository extends ParticipantEnrollmentRepository {
   getForDecision(visitorId: string, curriculumId: string): Promise<unknown | null>;
   getDecision(visitorId: string, curriculumId: string, requestId: string): Promise<unknown | null>;
-  recordDecision(decision: StageDecision): Promise<"recorded" | "exists" | "stale" | "missing" | "uncertain">;
+  recordDecision(decision: StageDecision): Promise<"recorded" | "exists" | "stale" | "missing" | "uncertain" | "review_required">;
 }
 
 type EnrollmentAggregate = {

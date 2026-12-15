@@ -473,6 +473,8 @@ async function main() {
 
     step("DISCONNECTED_DURABLE_PROVIDERS");
     const providerId="synthetic-provider-person", providerId2="synthetic-provider-person-2";
+    const providerId3="synthetic-provider-person-3", providerId4="synthetic-provider-person-4", providerId5="synthetic-provider-person-5", providerId6="synthetic-provider-person-6", providerId7="synthetic-provider-person-7";
+    const providerVisitors=[providerId,providerId2,providerId3,providerId4,providerId5,providerId6,providerId7];
     const providerIdentity={...identity,visitorId:providerId};
     let catalogBytes:Uint8Array=bytes;
     let loseApprovalAck=true, loseLearningAck=true;
@@ -480,31 +482,48 @@ async function main() {
     let beforeMentorCommit:(()=>Promise<void>)|undefined;
     let beforeMentorGuard:(()=>Promise<void>)|undefined;
     let failMentorWrite=false;
+    let failMentorRelease=false, loseMentorAssignmentAck=false, loseMentorReleaseAck=false, failGuardDelete=false;
+    let beforeMentorDecision:(()=>Promise<void>)|undefined;
     const providerTable=new Proxy(makeClient(),{get(target,property){
       const member=Reflect.get(target,property,target);
       if(typeof member!=="function")return member;
       if(property==="createEntity")return async (entity:{partitionKey:string;rowKey:string}&Record<string,unknown>)=>{
-        if(entity.recordType==="mentor-provider-guard"&&beforeMentorGuard){const fn=beforeMentorGuard;beforeMentorGuard=undefined;await fn();}
-        if(entity.recordType==="mentor-assignment"&&failMentorWrite)throw new Error("SYNTHETIC_UNCERTAIN_WRITE");
-        if(entity.recordType==="mentor-assignment"&&beforeMentorCommit){const fn=beforeMentorCommit;beforeMentorCommit=undefined;await fn();}
         const result=await target.createEntity(entity);
-        if(entity.recordType==="mentor-suitability-approval"&&loseApprovalAck){loseApprovalAck=false;throw new Error("SYNTHETIC_LOST_ACK");}
         if(entity.recordType==="learning-review"&&loseLearningAck){loseLearningAck=false;throw new Error("SYNTHETIC_LOST_ACK");}
         return result;
+      };
+      if(property==="deleteEntity")return async (...args:Parameters<TableClient["deleteEntity"]>)=>{
+        if(args[1]==="guard") {
+          assert.ok(typeof args[2]?.etag==="string"&&args[2].etag&&args[2].etag!=="*");
+          if(failGuardDelete)throw new Error("SYNTHETIC_INTERRUPTED_GUARD_DELETE");
+        }
+        return target.deleteEntity(...args);
       };
       if(property==="submitTransaction")return async (actions:Parameters<TableClient["submitTransaction"]>[0])=>{
         const list=[...actions];
         if(list.some(a=>a[0]==="create"&&(a[1] as {recordType?:unknown}).recordType==="module-completion")&&beforeProviderCommit){const fn=beforeProviderCommit;beforeProviderCommit=undefined;await fn();}
-        return target.submitTransaction(list);
+        const contains=(kind:string)=>list.some(a=>a[0]==="create"&&(a[1] as {recordType?:unknown}).recordType===kind);
+        if(contains("mentor-provider-guard")&&beforeMentorGuard){const fn=beforeMentorGuard;beforeMentorGuard=undefined;await fn();}
+        if(contains("mentor-assignment")&&failMentorWrite)throw new Error("SYNTHETIC_UNCERTAIN_WRITE");
+        if(contains("mentor-assignment")&&beforeMentorCommit){const fn=beforeMentorCommit;beforeMentorCommit=undefined;await fn();}
+        if(contains("mentor-suitability-decision")&&beforeMentorDecision){const fn=beforeMentorDecision;beforeMentorDecision=undefined;await fn();}
+        if(contains("mentor-provider-terminal")&&failMentorRelease)throw new Error("SYNTHETIC_UNCERTAIN_RELEASE");
+        const result=await target.submitTransaction(list);
+        if(contains("mentor-suitability-decision")&&loseApprovalAck){loseApprovalAck=false;throw new Error("SYNTHETIC_LOST_ACK");}
+        if(contains("mentor-assignment")&&loseMentorAssignmentAck){loseMentorAssignmentAck=false;throw new Error("SYNTHETIC_LOST_ASSIGNMENT_ACK");}
+        if(contains("mentor-provider-terminal")&&loseMentorReleaseAck){loseMentorReleaseAck=false;throw new Error("SYNTHETIC_LOST_RELEASE_ACK");}
+        return result;
       };
       return member.bind(target);
     }});
     const alternateMentor={...mentor,staffId:"synthetic-alternate-mentor"};
     const uncertainMentor={...mentor,staffId:"synthetic-uncertain-mentor"};
+    const decisionMentor={...mentor,staffId:"synthetic-decision-mentor"};
+    const legacyMentor={...mentor,staffId:"synthetic-legacy-mentor"};
     const providerConfig={...common,table:providerTable,readCatalogBytes:async()=>catalogBytes,
       trustedSha256:createHash("sha256").update(bytes).digest("hex"),ownerStaffIds:[pastor.staffId],
-      authorization:{...common.authorization,readStaffDirectory:async()=>[actor,leader,mentor,alternateMentor,uncertainMentor]},
-      visitors:{async getById(visitorId:string){return [providerId,providerId2].includes(visitorId)?{visitorId,name:"Fictional",createdAt:"",updatedAt:""}:null;}}};
+      authorization:{...common.authorization,readStaffDirectory:async()=>[actor,leader,mentor,alternateMentor,uncertainMentor,decisionMentor,legacyMentor]},
+      visitors:{async getById(visitorId:string){return providerVisitors.includes(visitorId)?{visitorId,name:"Fictional",createdAt:"",updatedAt:""}:null;}}};
     const providers=await createTrustedDiscipleshipProviders(providerConfig);
     const activationRequest={accessToken,requestId:"provider-activate",decision:"approved_for_operational_use" as const,curriculumId:catalog.curriculumId,curriculumVersion:catalog.version,sourceSha256:providerConfig.trustedSha256};
     await assert.rejects(providers.compose(accessToken),/ACTIVATION_REQUIRED/);
@@ -518,7 +537,7 @@ async function main() {
     await assert.rejects(providers.approveCurriculum({...activationRequest,requestId:"other-activation"}),/PROVIDER_WRITE_UNCONFIRMED/);
     catalogBytes=Buffer.from("changed");await assert.rejects(providers.compose(accessToken));catalogBytes=bytes;
     const durable=await providers.compose(accessToken);
-    for(const visitorId of [providerId,providerId2])await durable.enroll({accessToken,visitorId,requestId:`enroll-${visitorId}`,participationAgreed:true});
+    for(const visitorId of providerVisitors)await durable.enroll({accessToken,visitorId,requestId:`enroll-${visitorId}`,participationAgreed:true});
     const providerState=()=>durable.readPastoralState({accessToken,visitorId:providerId});
     const review=(week:number,requestId:string)=>({...providerIdentity,moduleId:catalog.modules[week-1].moduleId,week,accessToken,requestId,basis:"pastor_observed_learning" as const,observation:"Fictional participant demonstrated the module's central truth."});
     const verificationFor=(r:ReturnType<typeof review>,ref:string,requestId:string):VerifyModuleCompletionRequest=>({...providerIdentity,moduleId:r.moduleId,week:r.week,accessToken,requestId,supportingEvidenceRef:ref,attestation:"reviewed_module_completion"});
@@ -575,6 +594,141 @@ async function main() {
     failMentorWrite=false;
     await assert.rejects(restartedProviders.withdrawMentor({...mentorWithdraw,mentorStaffId:uncertainMentor.staffId,evidenceRef:uncertain.record.evidenceRef,requestId:"uncertain-withdrawal"}),/MENTOR_PROVIDER_BUSY/);
     assert.equal(await mentors.get(providerId2,curriculum),null);
+    step("DURABLE_MENTOR_OPERATION_RECOVERY");
+    const inspect=async(mentorStaffId:string)=>{
+      const result=await restartedProviders.inspectMentorRecovery({accessToken,mentorStaffId});assert.ok(result);return result;
+    };
+    const recoveryRequest=(mentorStaffId:string,operationId:string,requestId:string)=>({accessToken,mentorStaffId,operationId,requestId});
+    const blocked=await inspect(uncertainMentor.staffId);
+    const recovery=recoveryRequest(uncertainMentor.staffId,blocked.operationId,"cancel-uncertain");
+    actor={...pastor,roleLabel:"Staff"};await assert.rejects(restartedProviders.recoverMentorOperation(recovery),/ACCESS_DENIED/);actor=pastor;
+    const uncertainKey=key("mentor-suitability",[uncertainMentor.staffId]);
+    const startKey=`start-${blocked.operationId}`;
+    const originalStart=await client.getEntity(uncertainKey,startKey);
+    await client.deleteEntity(uncertainKey,startKey); // synthetic corruption only
+    await assert.rejects(restartedProviders.recoverMentorOperation(recovery),/PROVIDER_CORRUPT/);
+    assert.equal((await client.getEntity(uncertainKey,"guard")).token,blocked.operationId);
+    await client.createEntity({partitionKey:uncertainKey,rowKey:startKey,schemaVersion:1,recordType:"mentor-provider-start",recordJson:originalStart.recordJson as string});
+    // Commit cancellation, lose the opportunity to release the guard, then restart.
+    failMentorRelease=true;
+    await assert.rejects(providers.recoverMentorOperation(recovery),/MENTOR_GUARD_RELEASE_UNCONFIRMED/);
+    failMentorRelease=false;
+    assert.equal((await inspect(uncertainMentor.staffId)).operationId,blocked.operationId);
+    const recoveredMentor=await Promise.all([restartedProviders.recoverMentorOperation(recovery),providers.recoverMentorOperation(recovery)]);
+    assert.deepEqual(recoveredMentor[0].terminal,recoveredMentor[1].terminal);
+    assert.equal(recoveredMentor.filter(r=>r.created).length,1);
+    assert.equal(recoveredMentor[0].terminal.outcome,"cancelled");
+    assert.equal(await restartedProviders.inspectMentorRecovery({accessToken,mentorStaffId:uncertainMentor.staffId}),null);
+    assert.equal(await mentors.get(providerId2,curriculum),null);
+    assert.deepEqual((await restartedProviders.recoverMentorOperation(recovery)).terminal,recoveredMentor[0].terminal);
+
+    // The terminal transaction can commit before the conditional delete. A
+    // restart must finish that exact guard release, never recreate the outcome.
+    failMentorWrite=true;
+    await assert.rejects(durable.assignMentor({...mentorInput,visitorId:providerId2,mentorStaffId:uncertainMentor.staffId,requestId:"delete-interrupted-assignment"}));
+    failMentorWrite=false;
+    const interruptedGuard=await inspect(uncertainMentor.staffId);
+    const interruptedRecovery=recoveryRequest(uncertainMentor.staffId,interruptedGuard.operationId,"delete-interrupted-recovery");
+    failGuardDelete=true;
+    await assert.rejects(providers.recoverMentorOperation(interruptedRecovery),/MENTOR_GUARD_RELEASE_UNCONFIRMED/);
+    failGuardDelete=false;
+    const fencedGuard=await client.getEntity(uncertainKey,"guard");
+    assert.equal(fencedGuard.terminalOperationId,interruptedGuard.operationId);
+    const terminalRow=await client.getEntity(uncertainKey,`terminal-${interruptedGuard.operationId}`);
+    const resumedRelease=await restartedProviders.recoverMentorOperation(interruptedRecovery);
+    assert.equal(resumedRelease.created,false);
+    assert.deepEqual(resumedRelease.terminal,JSON.parse(terminalRow.recordJson as string));
+    assert.equal(await restartedProviders.inspectMentorRecovery({accessToken,mentorStaffId:uncertainMentor.staffId}),null);
+    assert.equal(await mentors.get(providerId2,curriculum),null);
+    console.log("[PASS] Interrupted exact-ETag guard delete resumes from immutable terminal receipt");
+
+    // A delayed assignment transaction loses to recovery. Leave a newer guard
+    // behind before the stale worker resumes; it must not release that guard.
+    let delayedOperation="", newerOperation="";
+    beforeMentorCommit=async()=>{
+      const guard=await inspect(uncertainMentor.staffId);delayedOperation=guard.operationId;
+      const result=await restartedProviders.recoverMentorOperation(recoveryRequest(uncertainMentor.staffId,guard.operationId,"cancel-delayed"));
+      assert.equal(result.terminal.outcome,"cancelled");
+      failMentorWrite=true;
+      await assert.rejects(durable.assignMentor({...mentorInput,visitorId:providerId3,mentorStaffId:uncertainMentor.staffId,requestId:"newer-guard"}));
+      failMentorWrite=false;
+      newerOperation=(await inspect(uncertainMentor.staffId)).operationId;
+      assert.notEqual(newerOperation,delayedOperation);
+    };
+    await assert.rejects(durable.assignMentor({...mentorInput,visitorId:providerId2,mentorStaffId:uncertainMentor.staffId,requestId:"delayed-assignment"}));
+    assert.equal(await mentors.get(providerId2,curriculum),null);
+    assert.equal((await inspect(uncertainMentor.staffId)).operationId,newerOperation);
+    assert.equal((await restartedProviders.recoverMentorOperation(recoveryRequest(uncertainMentor.staffId,newerOperation,"cancel-newer"))).terminal.outcome,"cancelled");
+    assert.equal(await mentors.get(providerId3,curriculum),null);
+
+    // Assignment wins, acknowledgement is lost, guard release is interrupted.
+    loseMentorAssignmentAck=true;failMentorRelease=true;
+    const committed=await durable.assignMentor({...mentorInput,visitorId:providerId4,mentorStaffId:uncertainMentor.staffId,requestId:"committed-before-recovery"});
+    failMentorRelease=false;
+    const committedGuard=await inspect(uncertainMentor.staffId);
+    const committedRecovery=recoveryRequest(uncertainMentor.staffId,committedGuard.operationId,"recover-committed");
+    const committedPk=key("mentor-assignment",[providerId4,curriculum]), committedRow=`operation-${committedGuard.operationId}`;
+    const originalOutcome=await client.getEntity(committedPk,committedRow);
+    assert.equal((await client.getEntity(committedPk,"record")).operationId,committedGuard.operationId);
+    await client.deleteEntity(committedPk,committedRow); // synthetic corruption only
+    await assert.rejects(restartedProviders.recoverMentorOperation(committedRecovery),/MENTOR_OPERATION_CORRUPT/);
+    assert.equal((await inspect(uncertainMentor.staffId)).operationId,committedGuard.operationId);
+    await client.createEntity({partitionKey:committedPk,rowKey:committedRow,schemaVersion:1,recordType:"mentor-assignment-operation",recordJson:originalOutcome.recordJson as string});
+    loseMentorReleaseAck=true;
+    const committedResult=await providers.recoverMentorOperation(committedRecovery);
+    assert.equal(committedResult.created,false); // terminal transaction committed; acknowledgement lost
+    assert.equal(committedResult.terminal.outcome,"committed");
+    assert.deepEqual(await mentors.get(providerId4,curriculum),committed.assignment);
+    assert.deepEqual((await restartedProviders.recoverMentorOperation(committedRecovery)).terminal,committedResult.terminal);
+    assert.equal(await restartedProviders.inspectMentorRecovery({accessToken,mentorStaffId:uncertainMentor.staffId}),null);
+
+    // Same-partition suitability decision is cancelled before its delayed write.
+    const decisionApproval={...approvalInput,mentorStaffId:decisionMentor.staffId,requestId:"decision-cancelled"};
+    beforeMentorDecision=async()=>{
+      const g=await inspect(decisionMentor.staffId);
+      assert.equal((await restartedProviders.recoverMentorOperation(recoveryRequest(decisionMentor.staffId,g.operationId,"cancel-approval"))).terminal.outcome,"cancelled");
+    };
+    await assert.rejects(providers.approveMentor(decisionApproval),/MENTOR_DECISION_CANCELLED/);
+    const newDecision=await providers.approveMentor({...decisionApproval,requestId:"decision-approved"});
+    assert.equal(newDecision.created,true);
+    const decisionWithdraw={...mentorWithdraw,mentorStaffId:decisionMentor.staffId,evidenceRef:newDecision.record.evidenceRef,requestId:"decision-withdraw-cancelled"};
+    beforeMentorDecision=async()=>{
+      const g=await inspect(decisionMentor.staffId);
+      assert.equal((await restartedProviders.recoverMentorOperation(recoveryRequest(decisionMentor.staffId,g.operationId,"cancel-withdrawal"))).terminal.outcome,"cancelled");
+    };
+    await assert.rejects(providers.withdrawMentor(decisionWithdraw),/MENTOR_DECISION_CANCELLED/);
+    assert.equal((await durable.assignMentor({...mentorInput,visitorId:providerId5,mentorStaffId:decisionMentor.staffId,requestId:"approval-survives-cancelled-withdrawal"})).created,true);
+    assert.equal((await providers.withdrawMentor({...decisionWithdraw,requestId:"decision-withdraw-complete"})).created,true);
+
+    step("EXPLICIT_MENTOR_REAPPROVAL");
+    const reapproval={...approvalInput,requestId:"mentor-reapproval",previousEvidenceRef:suitability.record.evidenceRef};
+    actor={...pastor,roleLabel:"Staff"};await assert.rejects(restartedProviders.reapproveMentor(reapproval),/ACCESS_DENIED/);actor=pastor;
+    await assert.rejects(restartedProviders.reapproveMentor({...reapproval,previousEvidenceRef:"wrong-reference"}),/MENTOR_REAPPROVAL_INVALID/);
+    const reapproved=await restartedProviders.reapproveMentor(reapproval);assert.equal(reapproved.created,true);
+    assert.notEqual(reapproved.record.evidenceRef,suitability.record.evidenceRef);
+    assert.deepEqual((await restartedProviders.reapproveMentor(reapproval)).record,reapproved.record);
+    assert.deepEqual((await restartedProviders.approveMentor(approvalInput)).record,suitability.record);
+    assert.deepEqual((await restartedProviders.withdrawMentor(mentorWithdraw)).record.evidenceRef,suitability.record.evidenceRef);
+    const reassigned=await durable.assignMentor({...mentorInput,visitorId:providerId6,requestId:"new-approval-assignment"});
+    assert.equal(reassigned.assignment.suitabilityEvidenceRef,reapproved.record.evidenceRef);
+    assert.deepEqual(await mentors.get(providerId,curriculum),durableAssignment.assignment);
+    await assert.rejects(restartedProviders.reapproveMentor({...reapproval,requestId:"unnecessary-reapproval"}),/MENTOR_REAPPROVAL_INVALID/);
+
+    // Phase 42C approval/withdrawal rows remain readable as immutable baseline;
+    // a legacy guard lacks a fencing receipt and cannot be expired or removed.
+    const legacyMentorKey=key("mentor-suitability",[legacyMentor.staffId]);
+    const legacyApproval={...suitability.record,mentorStaffId:legacyMentor.staffId,requestId:"legacy-approval",evidenceRef:key("suitability",[legacyMentor.staffId,"legacy-approval"])};
+    await client.createEntity({partitionKey:legacyMentorKey,rowKey:"approval",schemaVersion:1,recordType:"mentor-suitability-approval",recordJson:JSON.stringify(legacyApproval)});
+    const legacyAssignment=await durable.assignMentor({...mentorInput,visitorId:providerId7,mentorStaffId:legacyMentor.staffId,requestId:"legacy-approval-assignment"});
+    assert.equal(legacyAssignment.assignment.suitabilityEvidenceRef,legacyApproval.evidenceRef);
+    await client.createEntity({partitionKey:legacyMentorKey,rowKey:"guard",schemaVersion:1,recordType:"mentor-provider-guard",token:"legacy-token",intentJson:JSON.stringify({operation:"assign",requestId:"legacy-unknown",visitorId:providerId7,curriculumId:curriculum}),recordedAt:timestamp});
+    await assert.rejects(restartedProviders.inspectMentorRecovery({accessToken,mentorStaffId:legacyMentor.staffId}),/MENTOR_LEGACY_GUARD_REQUIRES_RECONCILIATION/);
+    await assert.rejects(restartedProviders.recoverMentorOperation(recoveryRequest(legacyMentor.staffId,"legacy-token","unsafe-legacy-cancel")),/MENTOR_LEGACY_GUARD_REQUIRES_RECONCILIATION/);
+    assert.equal((await client.getEntity(legacyMentorKey,"guard")).token,"legacy-token");
+    assert.equal((await client.getEntity(legacyMentorKey,"approval")).recordJson,JSON.stringify(legacyApproval));
+    console.log("[PASS] Assignment/cancellation race orderings, lost acknowledgements, concurrent recovery, stale guard fencing, explicit reapproval and legacy preservation");
+    console.log("MENTOR_PROVIDER_RECOVERY_AZURITE=PASS");
+    console.log("MENTOR_REAPPROVAL_AZURITE=PASS");
     const restartedDurable=await restartedProviders.compose(accessToken);
     assert.deepEqual(await restartedDurable.readPastoralState({accessToken,visitorId:providerId}),await providerState());
     assert.equal((await providerState()).passport.mentorStaffId,mentor.staffId);

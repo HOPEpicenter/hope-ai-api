@@ -37,13 +37,18 @@ export class DiscipleshipCreateOnlyTable<T> {
     };
   }
 
-  async create(value: T): Promise<"created" | "exists"> {
+  prepareCreateEntity(value: T) {
     const record = this.canonical(value);
     const address = this.address(this.identity(record));
     const recordJson = JSON.stringify(record);
     if (Buffer.byteLength(recordJson, "utf8") > MAX_JSON_BYTES) throw new Error("DISCIPLESHIP_RECORD_TOO_LARGE");
+    return { ...address, schemaVersion: 1, recordType: this.kind, recordJson };
+  }
+
+  async create(value: T): Promise<"created" | "exists"> {
+    const entity = this.prepareCreateEntity(value);
     try {
-      await this.table.createEntity({ ...address, schemaVersion: 1, recordType: this.kind, recordJson });
+      await this.table.createEntity(entity);
       return "created";
     } catch (error) {
       const { status, code } = storageError(error);

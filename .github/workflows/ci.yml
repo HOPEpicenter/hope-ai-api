@@ -88,7 +88,7 @@ jobs:
 
       - name: Geographic Community Intelligence isolated storage regressions
         shell: pwsh
-        run: ./scripts/test-community-intelligence-storage.ps1
+        run: ./scripts/test-community-intelligence-storage.ps1 -Suite All
 
       - name: Geographic Community Intelligence protected read regressions
         shell: pwsh
@@ -96,6 +96,14 @@ jobs:
           npx --no-install ts-node tests/communityIntelligence/syntheticVersionSelection.test.ts
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npx --no-install ts-node tests/communityIntelligence/geographicCommunityIntelligenceHttp.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Geographic Community Intelligence package selection regressions
+        shell: pwsh
+        run: |
+          npx --no-install ts-node tests/communityIntelligence/syntheticSourcePackageReview.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npx --no-install ts-node tests/communityIntelligence/syntheticPackageSelectionRepository.test.ts
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Curriculum catalog regressions

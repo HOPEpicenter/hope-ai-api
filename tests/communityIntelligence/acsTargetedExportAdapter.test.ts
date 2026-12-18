@@ -117,10 +117,18 @@ check("approved candidate adapter rejects incomplete or fabricated member bytes"
   assert.throws(() => buildApprovedAcsCandidates(fake), invalid);
 });
 
-// 01J section 14.2, four-decimal review precision. Only expected results;
-// the actual archive bytes stay outside Git and are passed by a local harness.
+// 01J section 14.2, four-decimal review precision. Each geography has its own
+// reference even where independently documented values happen to match.
+// Actual archive bytes stay outside Git and are passed by a local harness.
 type Golden = readonly [id: string, count: number, countMoe: number, share: number, shareMoe: number];
 const CITY: readonly Golden[] = [
+  ["age_0_17", 6782, 692.4962, 14.7252, 1.5035], ["age_18_34", 11488, 911.9655, 24.9430, 1.9800],
+  ["age_35_64", 19472, 1305.5397, 42.2780, 2.8344], ["age_65_plus", 8315, 743.0996, 18.0537, 1.6134],
+  ["households_with_under_18", 4220, 390, 20.8766, 1.8240], ["householder_living_alone", 8287, 863, 40.9963, 4.0868],
+  ["income_under_35k", 4153, 608.0954, 20.5452, 2.9439], ["income_35k_to_74999", 4904, 680.3727, 24.2604, 3.2855],
+  ["income_75k_plus", 11157, 863.9919, 55.1944, 3.9375]
+];
+const ZCTA_07601: readonly Golden[] = [
   ["age_0_17", 6782, 692.4962, 14.7252, 1.5035], ["age_18_34", 11488, 911.9655, 24.9430, 1.9800],
   ["age_35_64", 19472, 1305.5397, 42.2780, 2.8344], ["age_65_plus", 8315, 743.0996, 18.0537, 1.6134],
   ["households_with_under_18", 4220, 390, 20.8766, 1.8240], ["householder_living_alone", 8287, 863, 40.9963, 4.0868],
@@ -143,7 +151,7 @@ type GeographyGolden = Readonly<{
   households: number;
   householdsMoe: number;
 }>;
-const APPROVED_GOLDENS_BY_GEOGRAPHY: Readonly<Partial<Record<GeographyId, GeographyGolden>>> = {
+const APPROVED_GOLDENS_BY_GEOGRAPHY: Readonly<Record<GeographyId, GeographyGolden>> = {
   "1600000US3428680": {
     indicators: CITY, population: 46057, populationMoe: 38, populationMoeRaw: "38",
     populationMoeKind: "published_numeric", households: 20214, householdsMoe: 609
@@ -151,12 +159,24 @@ const APPROVED_GOLDENS_BY_GEOGRAPHY: Readonly<Partial<Record<GeographyId, Geogra
   "0500000US34003": {
     indicators: COUNTY, population: 962316, populationMoe: 0, populationMoeRaw: "*****",
     populationMoeKind: "controlled_estimate", households: 355127, householdsMoe: 1060
+  },
+  "860Z200US07601": {
+    indicators: ZCTA_07601, population: 46057, populationMoe: 38, populationMoeRaw: "38",
+    populationMoeKind: "published_numeric", households: 20214, householdsMoe: 609
   }
 };
 
+check("01J golden references are independently keyed for all three geographies", () => {
+  const geographyIds = GEOGRAPHIES.map(geography => geography.geoId);
+  assert.deepEqual(Object.keys(APPROVED_GOLDENS_BY_GEOGRAPHY).sort(), [...geographyIds].sort());
+  assert.equal(geographyIds.reduce((total, id) => total + APPROVED_GOLDENS_BY_GEOGRAPHY[id].indicators.length, 0), 27);
+  assert.notEqual(APPROVED_GOLDENS_BY_GEOGRAPHY["1600000US3428680"].indicators,
+    APPROVED_GOLDENS_BY_GEOGRAPHY["860Z200US07601"].indicators);
+});
+
 const packet = process.env.HOPE_ACS_01R_MEMBER_PACKET;
 if (packet) {
-  check("actual approved package: 12 records / 564 raw measure cells / 18 supported city and county proportions", () => {
+  check("actual approved package: 12 records / 564 raw measure cells / all 27 geography-specific proportions", () => {
     assert.ok(statSync(packet).size < 250000);
     const raw = JSON.parse(readFileSync(packet, "utf8")) as unknown;
     assert.ok(Array.isArray(raw)); assert.equal(raw.length, 12);
@@ -175,19 +195,10 @@ if (packet) {
     assert.equal(new Set(actual.candidates.map(c => c.snapshotKey)).size, 3);
     assert.deepEqual(actual.candidates.map(c => c.geography), GEOGRAPHIES);
     let proportions = 0;
-    let zctaIncomplete = 0;
     for (const candidate of actual.candidates) {
       assert.equal(candidate.status, "candidate"); assert.equal(candidate.publicationStatus, "not_published");
       assert.ok(Object.isFrozen(candidate)); assert.equal(candidate.indicators.length, 10);
       const reference = APPROVED_GOLDENS_BY_GEOGRAPHY[candidate.geography.geoId];
-      if (!reference) {
-        assert.equal(candidate.geography.geoId, "860Z200US07601");
-        assert.equal(candidate.geography.type, "zcta");
-        assert.equal(candidate.geography.label, "ZCTA 07601");
-        assert.equal(candidate.geography.boundaryVintage, "2020");
-        zctaIncomplete++;
-        continue;
-      }
       const population = candidate.indicators.find(i => i.definition.id === "population")!;
       assert.equal(population.status, "available"); assert.equal(population.estimate, reference.population);
       assert.equal(population.countMoe?.value, reference.populationMoe);
@@ -206,18 +217,17 @@ if (packet) {
         proportions++;
       }
     }
-    assert.equal(proportions, 18);
-    assert.equal(zctaIncomplete, 1);
+    assert.equal(proportions, 27);
     const replay = buildApprovedAcsCandidates([...members].reverse());
     assert.deepEqual(replay.candidates.map(c => c.snapshotKey), actual.candidates.map(c => c.snapshotKey));
     const altered = Buffer.from(members[0].bytes); altered[0] ^= 1;
     assert.throws(() => buildApprovedAcsCandidates([{ filename: members[0].filename, bytes: altered }, ...members.slice(1)]), /member hash/);
-    console.log("HOPE_ACS_01R_APPROVED_GOLDEN_PROPORTIONS=18/27");
+    console.log("HOPE_ACS_01R_APPROVED_GOLDEN_PROPORTIONS=27/27");
     console.log("HOPE_ACS_01R_PACKAGE_CELL_COUNT=564");
   });
   console.log("HOPE_ACS_01R_ACTUAL_PACKAGE=PASS");
 } else {
   console.log("HOPE_ACS_01R_ACTUAL_PACKAGE=NOT_RUN_LOCAL_PACKET_NOT_SUPPLIED");
 }
-console.log("HOPE_ACS_01R_ZCTA_07601_VALIDATION=INCOMPLETE_NO_APPROVED_GOLDEN");
+console.log("HOPE_ACS_01R_ZCTA_07601_REFERENCE=DOCUMENTED_01J_14_1_14_2");
 console.log(`HOPE_ACS_01R_CASES=${cases}`);

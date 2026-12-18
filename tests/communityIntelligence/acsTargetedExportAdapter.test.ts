@@ -1,6 +1,6 @@
 import * as assert from "node:assert/strict";
 import { readFileSync, statSync } from "node:fs";
-import { GEOGRAPHIES } from "../../src/domain/communityIntelligence/geography";
+import { GEOGRAPHIES, type GeographyId } from "../../src/domain/communityIntelligence/geography";
 import { APPROVED_ACS_ARCHIVES } from "../../src/domain/communityIntelligence/acsApprovedPackage";
 import { calculateSubsetShare, sumApproximateMoe } from "../../src/domain/communityIntelligence/acsStatistics";
 import { buildApprovedAcsCandidates, deriveAcsTableIndicatorInputs, normalizeTargetedAcsTable, parseTargetedCsv,
@@ -134,10 +134,29 @@ const COUNTY: readonly Golden[] = [
   ["income_under_35k", 46922, 1833.0450, 13.2127, 0.5147], ["income_35k_to_74999", 61860, 2023.9669, 17.4191, 0.5676],
   ["income_75k_plus", 246345, 3701.4820, 69.3681, 1.0215]
 ];
+type GeographyGolden = Readonly<{
+  indicators: readonly Golden[];
+  population: number;
+  populationMoe: number;
+  populationMoeRaw: string;
+  populationMoeKind: "controlled_estimate" | "published_numeric";
+  households: number;
+  householdsMoe: number;
+}>;
+const APPROVED_GOLDENS_BY_GEOGRAPHY: Readonly<Partial<Record<GeographyId, GeographyGolden>>> = {
+  "1600000US3428680": {
+    indicators: CITY, population: 46057, populationMoe: 38, populationMoeRaw: "38",
+    populationMoeKind: "published_numeric", households: 20214, householdsMoe: 609
+  },
+  "0500000US34003": {
+    indicators: COUNTY, population: 962316, populationMoe: 0, populationMoeRaw: "*****",
+    populationMoeKind: "controlled_estimate", households: 355127, householdsMoe: 1060
+  }
+};
 
 const packet = process.env.HOPE_ACS_01R_MEMBER_PACKET;
 if (packet) {
-  check("actual approved package: 12 records / 564 raw measure cells / all 27 01J proportions", () => {
+  check("actual approved package: 12 records / 564 raw measure cells / 18 supported city and county proportions", () => {
     assert.ok(statSync(packet).size < 250000);
     const raw = JSON.parse(readFileSync(packet, "utf8")) as unknown;
     assert.ok(Array.isArray(raw)); assert.equal(raw.length, 12);
@@ -154,38 +173,51 @@ if (packet) {
     assert.equal(actual.tables.reduce((n, table) => n + table.rows.reduce((m, row) => m + row.cells.length * 2, 0), 0), 564);
     assert.equal(actual.candidates.length, 3);
     assert.equal(new Set(actual.candidates.map(c => c.snapshotKey)).size, 3);
+    assert.deepEqual(actual.candidates.map(c => c.geography), GEOGRAPHIES);
     let proportions = 0;
+    let zctaIncomplete = 0;
     for (const candidate of actual.candidates) {
-      const county = candidate.geography.geoId === "0500000US34003";
       assert.equal(candidate.status, "candidate"); assert.equal(candidate.publicationStatus, "not_published");
       assert.ok(Object.isFrozen(candidate)); assert.equal(candidate.indicators.length, 10);
+      const reference = APPROVED_GOLDENS_BY_GEOGRAPHY[candidate.geography.geoId];
+      if (!reference) {
+        assert.equal(candidate.geography.geoId, "860Z200US07601");
+        assert.equal(candidate.geography.type, "zcta");
+        assert.equal(candidate.geography.label, "ZCTA 07601");
+        assert.equal(candidate.geography.boundaryVintage, "2020");
+        zctaIncomplete++;
+        continue;
+      }
       const population = candidate.indicators.find(i => i.definition.id === "population")!;
-      assert.equal(population.status, "available"); assert.equal(population.estimate, county ? 962316 : 46057);
-      assert.equal(population.countMoe?.value, county ? 0 : 38);
-      assert.equal(population.countMoe?.raw, county ? "*****" : "38");
-      assert.equal(population.countMoe?.kind, county ? "controlled_estimate" : "published_numeric");
+      assert.equal(population.status, "available"); assert.equal(population.estimate, reference.population);
+      assert.equal(population.countMoe?.value, reference.populationMoe);
+      assert.equal(population.countMoe?.raw, reference.populationMoeRaw);
+      assert.equal(population.countMoe?.kind, reference.populationMoeKind);
       assert.equal(population.share, null);
-      for (const [id, count, countMoe, share, shareMoe] of county ? COUNTY : CITY) {
+      for (const [id, count, countMoe, share, shareMoe] of reference.indicators) {
         const value = candidate.indicators.find(i => i.definition.id === id)!;
         assert.equal(value.status, "available"); assert.equal(value.estimate, count);
         near(value.countMoe!.value, countMoe); near(value.share!.percent, share); near(value.share!.moePercentagePoints, shareMoe);
         assert.equal(value.share!.method, "subset_approximate");
-        assert.equal(value.share!.denominator, value.definition.unit === "people" ? (county ? 962316 : 46057) : (county ? 355127 : 20214));
-        assert.equal(value.share!.denominatorMoe.value, value.definition.unit === "people" ? (county ? 0 : 38) : (county ? 1060 : 609));
+        assert.equal(value.share!.denominator, value.definition.unit === "people" ? reference.population : reference.households);
+        assert.equal(value.share!.denominatorMoe.value,
+          value.definition.unit === "people" ? reference.populationMoe : reference.householdsMoe);
         assert.equal(value.share!.interval.extendsBeyondNaturalBounds, false);
         proportions++;
       }
     }
-    assert.equal(proportions, 27);
+    assert.equal(proportions, 18);
+    assert.equal(zctaIncomplete, 1);
     const replay = buildApprovedAcsCandidates([...members].reverse());
     assert.deepEqual(replay.candidates.map(c => c.snapshotKey), actual.candidates.map(c => c.snapshotKey));
     const altered = Buffer.from(members[0].bytes); altered[0] ^= 1;
     assert.throws(() => buildApprovedAcsCandidates([{ filename: members[0].filename, bytes: altered }, ...members.slice(1)]), /member hash/);
-    console.log("HOPE_ACS_01R_01J_PROPORTIONS=27/27");
+    console.log("HOPE_ACS_01R_APPROVED_GOLDEN_PROPORTIONS=18/27");
     console.log("HOPE_ACS_01R_PACKAGE_CELL_COUNT=564");
   });
   console.log("HOPE_ACS_01R_ACTUAL_PACKAGE=PASS");
 } else {
   console.log("HOPE_ACS_01R_ACTUAL_PACKAGE=NOT_RUN_LOCAL_PACKET_NOT_SUPPLIED");
 }
+console.log("HOPE_ACS_01R_ZCTA_07601_VALIDATION=INCOMPLETE_NO_APPROVED_GOLDEN");
 console.log(`HOPE_ACS_01R_CASES=${cases}`);

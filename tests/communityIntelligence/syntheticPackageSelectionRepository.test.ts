@@ -13,30 +13,63 @@ class FakeTable {
   submits = 0;
   mode: "normal" | "lost_ack" | "failed" | "ack_without_write" = "normal";
   readError: unknown = null;
+  beforeMissingRead: (() => void | Promise<void>) | null = null;
+  lastTransactionError: unknown = null;
+  injectedTransactionError: unknown = null;
+  transactionViolations: string[] = [];
   private version = 0;
   async getEntity(partitionKey: string, rowKey: string) {
     if (this.readError) throw this.readError;
+    if (!this.rows.has(rowKey) && this.beforeMissingRead) {
+      const beforeMissingRead = this.beforeMissingRead;
+      this.beforeMissingRead = null;
+      await beforeMissingRead();
+    }
     const row = this.rows.get(rowKey);
     if (!row || row.partitionKey !== partitionKey) throw { statusCode: 404, code: "ResourceNotFound" };
     return structuredClone(row);
   }
   async submitTransaction(actions: Action[]) {
     this.submits++;
-    assert.equal(actions.length, 2);
-    assert.equal(new Set(actions.map(a => a[1].partitionKey)).size, 1);
-    assert.equal(actions[1][0], "create");
+    if (actions.length !== 2) this.violation("transaction action count");
+    if (new Set(actions.map(a => a[1].partitionKey)).size !== 1) this.violation("transaction partition");
+    if (actions[1][0] !== "create") this.violation("transaction receipt action");
     const next = new Map(this.rows);
     for (const [op, row, updateMode, options] of actions) {
       const current = next.get(row.rowKey);
-      if (op === "create") { if (current) throw { statusCode: 409 }; }
-      else { assert.equal(op, "update"); assert.equal(updateMode, "Replace"); assert.ok(options?.etag); assert.notEqual(options?.etag, "*");
-        if (!current || current.etag !== options?.etag) throw { statusCode: 412 }; }
+      if (op === "create") {
+        if (current) { this.lastTransactionError = { statusCode: 409 }; throw this.lastTransactionError; }
+      } else {
+        if (op !== "update") this.violation("transaction operation");
+        if (updateMode !== "Replace") this.violation("transaction update mode");
+        if (!options?.etag) this.violation("transaction missing ETag");
+        if (options?.etag === "*") this.violation("transaction wildcard ETag");
+        if (!current || current.etag !== options?.etag) {
+          this.lastTransactionError = { statusCode: 412 };
+          throw this.lastTransactionError;
+        }
+      }
       next.set(row.rowKey, { ...structuredClone(row), etag: `fictional-etag-${++this.version}` });
     }
-    if (this.mode === "failed") throw new Error("Uncertain transaction failure");
+    if (this.injectedTransactionError !== null) throw this.injectedTransactionError;
+    if (this.mode === "failed") {
+      this.lastTransactionError = new Error("Uncertain transaction failure");
+      throw this.lastTransactionError;
+    }
     if (this.mode !== "ack_without_write") this.rows = next;
-    if (this.mode === "lost_ack") throw new Error("Lost transaction acknowledgement");
+    if (this.mode === "lost_ack") {
+      this.lastTransactionError = new Error("Lost transaction acknowledgement");
+      throw this.lastTransactionError;
+    }
     return [];
+  }
+  private violation(message: string): never {
+    this.transactionViolations.push(message);
+    harnessViolations.push(message);
+    const error = new Error("TEST_HARNESS_ASSERTION_VIOLATION: " + message);
+    error.name = "AssertionError";
+    (error as Error & { code?: string }).code = "ERR_ASSERTION";
+    throw error;
   }
 }
 const first = GEOGRAPHIES.map(g => fixture(g.geoId));
@@ -54,10 +87,31 @@ function setup() {
     { get: async key => snapshots.get(key) ?? null });
   return { table, snapshots, repo };
 }
+function instrumentedReader(table: FakeTable, snapshots: Map<string, GeographicSnapshotCandidate>) {
+  let attempts = 0;
+  const port = {
+    getEntity: async (partitionKey: string, rowKey: string) => {
+      if (rowKey === head) attempts++;
+      return table.getEntity(partitionKey, rowKey);
+    },
+    submitTransaction: table.submitTransaction.bind(table)
+  } as unknown as SyntheticPackageSelectionTable;
+  return {
+    repo: new SyntheticPackageSelectionRepository(port, { get: async key => snapshots.get(key) ?? null }),
+    attempts: () => attempts
+  };
+}
 const head = "simulation-head";
 const row = (revision: number) => `simulation-receipt-${revision}`;
 let cases = 0;
-async function check(name: string, fn: () => Promise<void>) { await fn(); cases++; console.log("PASS " + name); }
+const harnessViolations: string[] = [];
+async function check(name: string, fn: () => Promise<void>) {
+  const before = harnessViolations.length;
+  await fn();
+  assert.equal(harnessViolations.length, before, "Test-harness assertion violation recorded");
+  cases++;
+  console.log("PASS " + name);
+}
 async function main() {
   await check("empty journal remains empty; missing table fails closed", async () => {
     const {table, repo} = setup(); const r = repo();
@@ -135,15 +189,120 @@ async function main() {
   await check("failed or falsely acknowledged transaction without receipt never retried", async () => {
     for (const mode of ["failed", "ack_without_write"] as const) {
       const {table, repo} = setup(); table.mode = mode;
-      await assert.rejects(repo().simulate(command(first, 0)), /WRITE_UNCONFIRMED_OR_CONFLICT/);
+      await assert.rejects(repo().simulate(command(first, 0)), (error: unknown) => {
+        assert.ok(error instanceof Error);
+        assert.equal(error.message, "SYNTHETIC_SELECTION_WRITE_UNCONFIRMED_OR_CONFLICT");
+        assert.ok("cause" in error);
+        assert.ok(error.cause);
+        assert.deepEqual(table.transactionViolations, []);
+        return true;
+      });
       assert.equal(table.submits, 1); assert.equal(table.rows.size, 0);
       table.mode = "normal"; await repo().simulate(command(first, 0)); table.mode = mode;
-      await assert.rejects(repo().simulate(command(second, 1)), /WRITE_UNCONFIRMED_OR_CONFLICT/);
+      await assert.rejects(repo().simulate(command(second, 1)), (error: unknown) => {
+        assert.ok(error instanceof Error);
+        assert.equal(error.message, "SYNTHETIC_SELECTION_WRITE_UNCONFIRMED_OR_CONFLICT");
+        assert.ok("cause" in error);
+        assert.ok(error.cause);
+        assert.deepEqual(table.transactionViolations, []);
+        return true;
+      });
       assert.equal(table.submits, 3); assert.equal((await repo().inspect()).revision, 1);
     }
   });
-  await check("corrupt missing or rewound head and altered receipts fail closed without repair", async () => {
-    for (const mutation of ["receipt", "missingReceipt", "missingHead", "rewoundHead", "etag", "missingSnapshot"] as const) {
+  await check("unconfirmed transaction preserves the exact original error as cause", async () => {
+    const {table, repo} = setup();
+    const original = new Error("known transaction failure");
+    table.injectedTransactionError = original;
+    await assert.rejects(repo().simulate(command(first, 0)), (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.message, "SYNTHETIC_SELECTION_WRITE_UNCONFIRMED_OR_CONFLICT");
+      assert.ok("cause" in error);
+      assert.strictEqual(error.cause, original);
+      return true;
+    });
+    assert.equal(table.submits, 1);
+    assert.equal(table.rows.size, 0);
+  });
+  await check("a transaction harness assertion is propagated, not swallowed", async () => {
+    const {table, repo} = setup();
+    const assertion = new assert.AssertionError({ message: "injected harness assertion" });
+    table.injectedTransactionError = assertion;
+    await assert.rejects(repo().simulate(command(first, 0)), (error: unknown) => {
+      assert.strictEqual(error, assertion);
+      return true;
+    });
+    assert.equal(table.submits, 1);
+    assert.equal(table.rows.size, 0);
+  });
+  await check("legitimate concurrent advancement retries one journal read and converges", async () => {
+    const {table, snapshots, repo} = setup();
+    await repo().simulate(command(first, 0));
+    const observer = instrumentedReader(table, snapshots);
+    table.beforeMissingRead = async () => {
+      await repo().simulate(command(second, 1));
+    };
+    const state = await observer.repo.inspect();
+    assert.equal(state.revision, 2);
+    assert.equal(state.simulatedSelection?.command.targetPackageKey, command(second, 1).targetPackageKey);
+    assert.equal(observer.attempts(), 2);
+    assert.equal(table.submits, 2);
+    assert.equal(table.transactionViolations.length, 0);
+  });
+  await check("persistent rewound head stops after two journal attempts without writes", async () => {
+    const {table, snapshots, repo} = setup();
+    await repo().simulate(command(first, 0));
+    const oldHead = structuredClone(table.rows.get(head)!);
+    await repo().simulate(command(second, 1));
+    table.rows.set(head, oldHead);
+    const observer = instrumentedReader(table, snapshots);
+    await assert.rejects(observer.repo.inspect(), { message: "SYNTHETIC_SELECTION_HEAD_ADVANCED_OR_REWOUND" });
+    assert.equal(observer.attempts(), 2);
+    assert.equal(table.submits, 2);
+  });
+  await check("unrelated journal corruption is not retried or repaired", async () => {
+    const {table, snapshots, repo} = setup();
+    await repo().simulate(command(first, 0));
+    table.rows.get(row(1))!.recordJson = "{";
+    const observer = instrumentedReader(table, snapshots);
+    await assert.rejects(observer.repo.inspect(), { message: "INVALID_STORED_SYNTHETIC_SELECTION_RECEIPT" });
+    assert.equal(observer.attempts(), 1);
+    assert.equal(table.submits, 1);
+  });
+  await check("persistent concurrent-read corruption fails closed after one retry", async () => {
+    const {table, repo} = setup();
+    await repo().simulate(command(first, 0));
+    table.beforeMissingRead = async () => {
+      await repo().simulate(command(second, 1));
+      table.rows.get(row(2))!.recordJson = "{";
+    };
+    await assert.rejects(repo().inspect(), /INVALID_STORED_SYNTHETIC_SELECTION_RECEIPT/);
+    assert.equal(table.transactionViolations.length, 0);
+  });
+  await check("genuine stale ETag and duplicate receipt return precise transaction statuses", async () => {
+    const {table, repo} = setup();
+    await repo().simulate(command(first, 0));
+    const stale = table.rows.get(head)!;
+    await assert.rejects(table.submitTransaction([
+      ["update", { ...stale, recordJson: "stale-probe" }, "Replace", { etag: "fictional-etag-stale" }],
+      ["create", { partitionKey: "synthetic-geographic-package-selection-v1", rowKey: "unused-receipt", recordJson: "unused", schemaVersion: 1, recordType: "synthetic-package-receipt" }]
+    ]), (error: unknown) => {
+      assert.deepEqual(error, { statusCode: 412 });
+      return true;
+    });
+    const duplicate = table.rows.get(row(1))!;
+    const headRow = table.rows.get(head)!;
+    await assert.rejects(table.submitTransaction([
+      ["update", { ...headRow, recordJson: "duplicate-head-probe" }, "Replace", { etag: headRow.etag }],
+      ["create", { ...duplicate }]
+    ]), (error: unknown) => {
+      assert.deepEqual(error, { statusCode: 409 });
+      return true;
+    });
+    assert.deepEqual(table.transactionViolations, []);
+  });
+  await check("corrupt missing or rewound head and altered receipts fail closed with exact codes", async () => {
+    for (const mutation of ["receipt", "missingReceipt", "missingHead", "rewoundHead", "etag", "missingSnapshot", "malformedReceiptJson", "malformedHeadJson", "malformedStoredCommand"] as const) {
       const {table, snapshots, repo} = setup(); await repo().simulate(command(first, 0));
       const originalHead = structuredClone(table.rows.get(head)!); await repo().simulate(command(second, 1));
       if (mutation === "receipt") { const data = table.rows.get(row(1))!; data.recordJson = data.recordJson.replace("not_published", "published"); }
@@ -152,8 +311,66 @@ async function main() {
       if (mutation === "rewoundHead") table.rows.set(head, originalHead);
       if (mutation === "etag") table.rows.get(head)!.etag = "*";
       if (mutation === "missingSnapshot") snapshots.delete(first[0].snapshotKey);
-      await assert.rejects(repo().inspect()); await assert.rejects(repo().simulate(command(third, 2))); assert.equal(table.submits, 2);
+      if (mutation === "malformedReceiptJson") table.rows.get(row(1))!.recordJson = "{";
+      if (mutation === "malformedHeadJson") table.rows.get(head)!.recordJson = "{";
+      if (mutation === "malformedStoredCommand") {
+        const receipt = table.rows.get(row(1))!;
+        const value = JSON.parse(receipt.recordJson);
+        value.command = { ...value.command, approved: true };
+        receipt.recordJson = JSON.stringify(value);
+      }
+      const expected = {
+        receipt: /INVALID_STORED_SYNTHETIC_SELECTION_RECEIPT/,
+        missingReceipt: /SYNTHETIC_SELECTION_RECEIPT_MISSING/,
+        missingHead: /SYNTHETIC_SELECTION_HEAD_MISSING/,
+        rewoundHead: /SYNTHETIC_SELECTION_HEAD_ADVANCED_OR_REWOUND/,
+        etag: /INVALID_STORED_SYNTHETIC_SELECTION_HEAD/,
+        missingSnapshot: /INVALID_GEOGRAPHIC_SNAPSHOT/,
+        malformedReceiptJson: /INVALID_STORED_SYNTHETIC_SELECTION_RECEIPT/,
+        malformedHeadJson: /INVALID_STORED_SYNTHETIC_SELECTION_HEAD/,
+        malformedStoredCommand: /INVALID_STORED_SYNTHETIC_SELECTION_RECEIPT/
+      }[mutation];
+      await assert.rejects(repo().inspect(), expected);
+      await assert.rejects(repo().simulate(command(third, 2)), expected);
+      assert.equal(table.submits, 2);
     }
+  });
+  await check("malformed stored JSON retains its syntax diagnostic as cause", async () => {
+    const {table, repo} = setup();
+    await repo().simulate(command(first, 0));
+    table.rows.get(row(1))!.recordJson = "{";
+    let diagnostic: unknown;
+    try { JSON.parse("{"); } catch (error) { diagnostic = error; }
+    assert.ok(diagnostic instanceof SyntaxError);
+    await assert.rejects(repo().inspect(), (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.message, "INVALID_STORED_SYNTHETIC_SELECTION_RECEIPT");
+      assert.ok("cause" in error);
+      assert.ok(error.cause instanceof SyntaxError);
+      assert.equal(error.cause.message, diagnostic.message);
+      return true;
+    });
+    assert.equal(table.submits, 1);
+  });
+  await check("invalid stored command retains its cause and differs from invalid caller command", async () => {
+    const {table, repo} = setup();
+    const valid = command(first, 0);
+    const invalid = { ...valid, approved: true };
+    await assert.rejects(repo().simulate(invalid), { message: "INVALID_SYNTHETIC_PACKAGE_COMMAND" });
+    await repo().simulate(valid);
+    const stored = table.rows.get(row(1))!;
+    const receipt = JSON.parse(stored.recordJson);
+    receipt.command = invalid;
+    stored.recordJson = JSON.stringify(receipt);
+    await assert.rejects(repo().inspect(), (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.message, "INVALID_STORED_SYNTHETIC_SELECTION_RECEIPT");
+      assert.ok("cause" in error);
+      assert.ok(error.cause instanceof Error);
+      assert.equal(error.cause.message, "INVALID_SYNTHETIC_PACKAGE_COMMAND");
+      return true;
+    });
+    assert.equal(table.submits, 1);
   });
   console.log("HOPE_01U_DURABLE_PACKAGE_SELECTION_CASES=" + cases);
 }

@@ -129,7 +129,10 @@ async function main() {
       await assert.rejects(journal.submitTransaction([
         ["update", { partitionKey, rowKey: headKey, recordJson: "synthetic-invalid-probe" }, "Merge", { etag: staleEtag }],
         ["create", { partitionKey, rowKey: poisonRow, recordJson: "synthetic-probe" }]
-      ]));
+      ]), (error: unknown) => {
+        assert.equal((error as { statusCode?: unknown }).statusCode, 412);
+        return true;
+      });
       assert.equal((await readHead()).recordJson, before.recordJson);
       assert.equal((await readHead()).etag, before.etag);
       assert.equal(await rowCount(journal), 3);
@@ -139,7 +142,10 @@ async function main() {
       await assert.rejects(journal.submitTransaction([
         ["update", { partitionKey, rowKey: headKey, recordJson: "synthetic-invalid-probe" }, "Merge", { etag: before.etag }],
         ["create", { partitionKey, rowKey: receiptRow(2), recordJson: "synthetic-duplicate-probe" }]
-      ]));
+      ]), (error: unknown) => {
+        assert.equal((error as { statusCode?: unknown }).statusCode, 409);
+        return true;
+      });
       assert.equal((await readHead()).recordJson, before.recordJson);
       assert.equal((await readHead()).etag, before.etag);
       assert.equal((await readReceipt(2)).recordJson, prior.recordJson);

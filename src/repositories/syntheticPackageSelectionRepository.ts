@@ -15,6 +15,24 @@ const receiptRow = (revision: number) => `simulation-receipt-${revision}`;
 const digest = (value: unknown) => "sha256:" + createHash("sha256").update(JSON.stringify(value), "utf8").digest("hex");
 const isKey = (value: unknown): value is string => typeof value === "string" && /^sha256:[a-f0-9]{64}$/.test(value);
 const isRevision = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= MAX_SYNTHETIC_PACKAGE_REVISIONS;
+function testHarnessAssertionViolation(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const v = error as { name?: unknown; code?: unknown };
+  return v.name === "AssertionError" || v.code === "ERR_ASSERTION";
+}
+function errorWithCause(message: string, cause: unknown): Error {
+  const error = new Error(message);
+  Object.defineProperty(error, "cause", { value: cause, writable: true, configurable: true });
+  return error;
+}
+function storedSelectionError(recordType: string, cause: unknown): Error {
+  const code = recordType === "synthetic-package-head"
+    ? "INVALID_STORED_SYNTHETIC_SELECTION_HEAD"
+    : recordType === "synthetic-package-receipt"
+      ? "INVALID_STORED_SYNTHETIC_SELECTION_RECEIPT"
+      : "INVALID_STORED_SYNTHETIC_SELECTION";
+  return errorWithCause(code, cause);
+}
 const record = (value: unknown): Record<string, unknown> => {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("INVALID_SYNTHETIC_SELECTION_RECORD");
   return value as Record<string, unknown>;
@@ -95,15 +113,21 @@ export class SyntheticPackageSelectionRepository {
       const e = error as { statusCode?: unknown; code?: unknown; details?: { errorCode?: unknown } } | null;
       const code = e?.details?.errorCode ?? e?.code;
       if (e?.statusCode === 404 && (code === "ResourceNotFound" || code === "EntityNotFound")) return null;
-      throw new Error("SYNTHETIC_SELECTION_READ_UNAVAILABLE");
+      throw errorWithCause("SYNTHETIC_SELECTION_READ_UNAVAILABLE", error);
     }
     if (row.partitionKey !== partitionKey || row.rowKey !== rowKey || row.schemaVersion !== 1 ||
         row.recordType !== recordType || typeof row.recordJson !== "string" ||
         Buffer.byteLength(row.recordJson, "utf8") > MAX_JSON_BYTES ||
         typeof row.etag !== "string" || !row.etag.length || row.etag === "*") {
-      throw new Error("INVALID_STORED_SYNTHETIC_SELECTION");
+      throw storedSelectionError(recordType, new Error("INVALID_STORED_SELECTION_ENTITY"));
     }
-    return { value: record(JSON.parse(row.recordJson)), json: row.recordJson, etag: row.etag };
+    let value: Record<string, unknown>;
+    try {
+      value = record(JSON.parse(row.recordJson));
+    } catch (error) {
+      throw storedSelectionError(recordType, error);
+    }
+    return { value, json: row.recordJson, etag: row.etag };
   }
 
   // Load and validate immutable candidates before trusting a package reference.
@@ -158,29 +182,55 @@ export class SyntheticPackageSelectionRepository {
       if (await this.read(receiptRow(1), "synthetic-package-receipt")) throw new Error("SYNTHETIC_SELECTION_HEAD_MISSING");
       return { history, etag: null };
     }
-    if (!isRevision(row.value.revision) || row.value.revision < 1 || !isKey(row.value.receiptKey)) throw new Error("INVALID_STORED_SYNTHETIC_SELECTION_HEAD");
+    if (!isRevision(row.value.revision) || row.value.revision < 1 || !isKey(row.value.receiptKey)) {
+      throw errorWithCause("INVALID_STORED_SYNTHETIC_SELECTION_HEAD",
+        new Error("INVALID_STORED_HEAD_SHAPE"));
+    }
     const head: Head = { revision: row.value.revision, receiptKey: row.value.receiptKey };
-    if (JSON.stringify(head) !== row.json) throw new Error("INVALID_STORED_SYNTHETIC_SELECTION_HEAD");
+    if (JSON.stringify(head) !== row.json) {
+      throw errorWithCause("INVALID_STORED_SYNTHETIC_SELECTION_HEAD",
+        new Error("NONCANONICAL_STORED_HEAD"));
+    }
     for (let revision = 1; revision <= head.revision; revision++) {
       const stored = await this.read(receiptRow(revision), "synthetic-package-receipt");
       if (!stored) throw new Error("SYNTHETIC_SELECTION_RECEIPT_MISSING");
-      const canonical = await this.receipt(commandFrom(stored.value.command), history, cache);
-      if (JSON.stringify(canonical) !== stored.json) throw new Error("INVALID_STORED_SYNTHETIC_SELECTION_RECEIPT");
+      let command: SyntheticPackageSelectionCommand;
+      try { command = commandFrom(stored.value.command); }
+      catch (error) { throw errorWithCause("INVALID_STORED_SYNTHETIC_SELECTION_RECEIPT", error); }
+      const canonical = await this.receipt(command, history, cache);
+      if (JSON.stringify(canonical) !== stored.json) {
+        throw errorWithCause("INVALID_STORED_SYNTHETIC_SELECTION_RECEIPT",
+          new Error("NONCANONICAL_STORED_RECEIPT"));
+      }
       history.push(canonical);
     }
-    if (history[history.length - 1].receiptKey !== head.receiptKey) throw new Error("SYNTHETIC_SELECTION_HEAD_MISMATCH");
+    if (history[history.length - 1].receiptKey !== head.receiptKey) {
+      throw errorWithCause("SYNTHETIC_SELECTION_HEAD_MISMATCH",
+        new Error("STORED_HEAD_RECEIPT_KEY_MISMATCH"));
+    }
     // A later immutable receipt without the corresponding head is not a valid
     // observed state. Concurrent advancement may require a fresh caller read.
     if (await this.read(receiptRow(head.revision + 1), "synthetic-package-receipt")) throw new Error("SYNTHETIC_SELECTION_HEAD_ADVANCED_OR_REWOUND");
     return { history, etag: row.etag };
   }
 
-  async inspect(): Promise<SyntheticPackageSelectionState> { return view((await this.journal(new Map())).history); }
+  private async journalWithConcurrentReadRetry(cache: Map<string, unknown>): Promise<Journal> {
+    try {
+      return await this.journal(cache);
+    } catch (error) {
+      if (!(error instanceof Error) || error.message !== "SYNTHETIC_SELECTION_HEAD_ADVANCED_OR_REWOUND") throw error;
+      return await this.journal(cache);
+    }
+  }
+
+  async inspect(): Promise<SyntheticPackageSelectionState> {
+    return view((await this.journalWithConcurrentReadRetry(new Map())).history);
+  }
 
   async simulate(value: unknown): Promise<SyntheticPackageSelectionReceipt> {
     const command = commandFrom(value);
     const cache = new Map<string, unknown>();
-    const journal = await this.journal(cache);
+    const journal = await this.journalWithConcurrentReadRetry(cache);
     const prior = journal.history[command.expectedRevision];
     if (prior) {
       if (!isDeepStrictEqual(prior.command, command)) throw new Error("SYNTHETIC_SELECTION_REVISION_CONFLICT");
@@ -192,10 +242,24 @@ export class SyntheticPackageSelectionRepository {
       journal.etag === null ? ["create", next] : ["update", next, "Replace", { etag: journal.etag }],
       ["create", entity(receiptRow(receipt.revision), "synthetic-package-receipt", receipt)]
     ];
+    let writeError: unknown = null;
     try { await this.table.submitTransaction(actions); }
-    catch { /* uncertain or competing write: confirm exact immutable receipt, never resubmit */ }
-    const confirmed = (await this.journal(new Map())).history[command.expectedRevision];
-    if (!confirmed || !isDeepStrictEqual(confirmed, receipt)) throw new Error("SYNTHETIC_SELECTION_WRITE_UNCONFIRMED_OR_CONFLICT");
+    catch (error) {
+      if (testHarnessAssertionViolation(error)) throw error;
+      writeError = error;
+      // uncertain or competing write: confirm exact immutable receipt, never resubmit
+    }
+    let confirmedJournal: Journal;
+    try {
+      confirmedJournal = await this.journalWithConcurrentReadRetry(new Map());
+    } catch (error) {
+      throw error;
+    }
+    const confirmed = confirmedJournal.history[command.expectedRevision];
+    if (!confirmed || !isDeepStrictEqual(confirmed, receipt)) {
+      throw errorWithCause("SYNTHETIC_SELECTION_WRITE_UNCONFIRMED_OR_CONFLICT",
+        writeError ?? new Error("CONFIRMED_RECEIPT_READBACK_MISMATCH"));
+    }
     return confirmed;
   }
 }

@@ -53,15 +53,17 @@ async function rowCount(c: TableClient) {
 // SDK client submits its prepared actions. No sleeps or timing-dependent race.
 function interleaved(c: TableClient, beforeSubmit: (actions: TransactionAction[]) => Promise<void>) {
   let attempts = 0;
+  const violations: unknown[] = [];
   const port = {
     getEntity: c.getEntity.bind(c),
     submitTransaction: async (actions: TransactionAction[]) => {
       attempts++;
-      await beforeSubmit(actions);
+      try { await beforeSubmit(actions); }
+      catch (error) { violations.push(error); throw error; }
       return c.submitTransaction(actions);
     }
   } as unknown as SyntheticPackageSelectionTable;
-  return { port, attempts: () => attempts };
+  return { port, attempts: () => attempts, violations };
 }
 
 async function main() {
@@ -91,6 +93,16 @@ async function main() {
       for (const snapshot of all) assert.equal(await snapshots.createIfAbsent(snapshot), "created");
       assert.equal(await rowCount(storage), 5);
     });
+    await check("interleaved hook assertion cannot silently satisfy a conflict test", async () => {
+      const failing = interleaved(journal, async () => { assert.fail("synthetic hook assertion"); });
+      const contender = new SyntheticPackageSelectionRepository(failing.port, snapshots);
+      await assert.rejects(contender.simulate(command(c, 0, "hook-failure")), /WRITE_UNCONFIRMED_OR_CONFLICT/);
+      assert.equal(failing.attempts(), 1);
+      assert.equal(failing.violations.length, 1);
+      assert.ok(failing.violations[0] instanceof assert.AssertionError);
+      assert.throws(() => assert.deepEqual(failing.violations, []), assert.AssertionError);
+      assert.equal(await rowCount(journal), 0);
+    });
     await check("competing initial transactions commit exactly one complete package", async () => {
       const losing = interleaved(journal, async actions => {
         assert.equal(actions[0][0], "create"); assert.equal(actions[1][0], "create");
@@ -99,6 +111,7 @@ async function main() {
       const contender = new SyntheticPackageSelectionRepository(losing.port, snapshots);
       await assert.rejects(contender.simulate(command(c, 0, "c1")), /WRITE_UNCONFIRMED_OR_CONFLICT/);
       assert.equal(losing.attempts(), 1);
+      assert.deepEqual(losing.violations, []);
       const selected = (await first.inspect()).simulatedSelection!;
       assert.deepEqual(selected.command, a1); assert.equal(selected.revision, 1);
       assert.equal(await rowCount(journal), 2);
@@ -115,6 +128,7 @@ async function main() {
       await assert.rejects(new SyntheticPackageSelectionRepository(losing.port, snapshots)
         .simulate(command(c, 1, "c2")), /WRITE_UNCONFIRMED_OR_CONFLICT/);
       assert.equal(losing.attempts(), 1);
+      assert.deepEqual(losing.violations, []);
       const selected = (await first.inspect()).simulatedSelection!;
       assert.equal(selected.revision, 2); assert.deepEqual(selected.command, b2);
       assert.equal((await readReceipt(1)).recordJson, previous.recordJson);
@@ -178,6 +192,7 @@ async function main() {
       await assert.rejects(repo.simulate(command(c, 3, "unselected-rollback", 1)), /ROLLBACK_TARGET_MISMATCH/);
       await assert.rejects(repo.simulate(command(b, 3, "b2", 2)), /REVIEW_REFERENCE_REUSED/);
       assert.equal(instrumented.attempts(), 0);
+      assert.deepEqual(instrumented.violations, []);
       assert.equal((await first.inspect()).revision, 3);
       assert.equal(await rowCount(journal), 4);
     });
@@ -213,6 +228,7 @@ async function main() {
       await assert.rejects(repo.inspect(), /INVALID_STORED_SYNTHETIC_SELECTION_RECEIPT/);
       await assert.rejects(repo.simulate(command(a, 4, "rollback-corrupt", 1)), /INVALID_STORED_SYNTHETIC_SELECTION_RECEIPT/);
       assert.equal(instrumented.attempts(), 0);
+      assert.deepEqual(instrumented.violations, []);
       assert.equal((await readReceipt(1)).recordJson, corrupt);
       assert.equal((await readHead()).recordJson, before.recordJson);
       assert.equal(await rowCount(journal), 5);

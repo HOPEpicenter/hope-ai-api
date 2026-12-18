@@ -1,4 +1,5 @@
 import * as assert from "node:assert/strict";
+import { inspect } from "node:util";
 import type { GeographicSnapshotCandidate } from "../../src/domain/communityIntelligence/contracts";
 import { GEOGRAPHIES } from "../../src/domain/communityIntelligence/geography";
 import { prepareSyntheticSourcePackage } from "../../src/domain/communityIntelligence/syntheticSourcePackageReview";
@@ -210,26 +211,37 @@ async function main() {
       assert.equal(table.submits, 3); assert.equal((await repo().inspect()).revision, 1);
     }
   });
-  await check("unconfirmed transaction preserves the exact original error as cause", async () => {
+  await check("unconfirmed transaction exposes only sanitized diagnostic metadata", async () => {
     const {table, repo} = setup();
-    const original = new Error("known transaction failure");
+    const secret = "fabricated-sensitive-value";
+    const original = Object.assign(new Error(secret), {
+      name: "RestError", statusCode: 409, code: "EntityAlreadyExists",
+      request: { headers: { authorization: secret } }, response: { body: secret }
+    });
     table.injectedTransactionError = original;
     await assert.rejects(repo().simulate(command(first, 0)), (error: unknown) => {
       assert.ok(error instanceof Error);
       assert.equal(error.message, "SYNTHETIC_SELECTION_WRITE_UNCONFIRMED_OR_CONFLICT");
       assert.ok("cause" in error);
-      assert.strictEqual(error.cause, original);
+      assert.deepEqual(error.cause, { name: "RestError", statusCode: 409, code: "EntityAlreadyExists" });
+      assert.notStrictEqual(error.cause, original);
+      assert.equal(inspect(error, { depth: null }).includes(secret), false);
+      assert.equal(JSON.stringify({ message: error.message, stack: error.stack, cause: error.cause }).includes(secret), false);
       return true;
     });
     assert.equal(table.submits, 1);
     assert.equal(table.rows.size, 0);
   });
-  await check("a transaction harness assertion is propagated, not swallowed", async () => {
+  await check("unrecognized diagnostic fields and malformed status are excluded", async () => {
     const {table, repo} = setup();
-    const assertion = new assert.AssertionError({ message: "injected harness assertion" });
-    table.injectedTransactionError = assertion;
+    table.injectedTransactionError = { name: "FabricatedSensitiveName", code: "FabricatedSensitiveCode",
+      statusCode: 9999, request: { authorization: "fabricated-sensitive-value" } };
     await assert.rejects(repo().simulate(command(first, 0)), (error: unknown) => {
-      assert.strictEqual(error, assertion);
+      assert.ok(error instanceof Error);
+      assert.equal(error.message, "SYNTHETIC_SELECTION_WRITE_UNCONFIRMED_OR_CONFLICT");
+      assert.ok("cause" in error);
+      assert.deepEqual(error.cause, {});
+      assert.equal(inspect(error, { depth: null }).includes("fabricated-sensitive-value"), false);
       return true;
     });
     assert.equal(table.submits, 1);
@@ -335,19 +347,15 @@ async function main() {
       assert.equal(table.submits, 2);
     }
   });
-  await check("malformed stored JSON retains its syntax diagnostic as cause", async () => {
+  await check("malformed stored JSON retains only its sanitized syntax diagnostic", async () => {
     const {table, repo} = setup();
     await repo().simulate(command(first, 0));
     table.rows.get(row(1))!.recordJson = "{";
-    let diagnostic: unknown;
-    try { JSON.parse("{"); } catch (error) { diagnostic = error; }
-    assert.ok(diagnostic instanceof SyntaxError);
     await assert.rejects(repo().inspect(), (error: unknown) => {
       assert.ok(error instanceof Error);
       assert.equal(error.message, "INVALID_STORED_SYNTHETIC_SELECTION_RECEIPT");
       assert.ok("cause" in error);
-      assert.ok(error.cause instanceof SyntaxError);
-      assert.equal(error.cause.message, diagnostic.message);
+      assert.deepEqual(error.cause, { name: "SyntaxError" });
       return true;
     });
     assert.equal(table.submits, 1);
@@ -366,8 +374,7 @@ async function main() {
       assert.ok(error instanceof Error);
       assert.equal(error.message, "INVALID_STORED_SYNTHETIC_SELECTION_RECEIPT");
       assert.ok("cause" in error);
-      assert.ok(error.cause instanceof Error);
-      assert.equal(error.cause.message, "INVALID_SYNTHETIC_PACKAGE_COMMAND");
+      assert.deepEqual(error.cause, { name: "Error", code: "INVALID_SYNTHETIC_PACKAGE_COMMAND" });
       return true;
     });
     assert.equal(table.submits, 1);

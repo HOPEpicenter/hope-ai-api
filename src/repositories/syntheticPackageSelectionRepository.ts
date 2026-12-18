@@ -15,14 +15,35 @@ const receiptRow = (revision: number) => `simulation-receipt-${revision}`;
 const digest = (value: unknown) => "sha256:" + createHash("sha256").update(JSON.stringify(value), "utf8").digest("hex");
 const isKey = (value: unknown): value is string => typeof value === "string" && /^sha256:[a-f0-9]{64}$/.test(value);
 const isRevision = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= MAX_SYNTHETIC_PACKAGE_REVISIONS;
-function testHarnessAssertionViolation(error: unknown): boolean {
-  if (!error || typeof error !== "object") return false;
-  const v = error as { name?: unknown; code?: unknown };
-  return v.name === "AssertionError" || v.code === "ERR_ASSERTION";
-}
+const diagnosticNames = new Set(["Error", "SyntaxError", "TypeError", "RangeError", "RestError"]);
+const diagnosticCodes = new Set([
+  "ResourceNotFound", "EntityNotFound", "TableNotFound", "EntityAlreadyExists",
+  "UpdateConditionNotSatisfied", "ConditionNotMet", "ECONNRESET", "ETIMEDOUT",
+  "INVALID_SYNTHETIC_SELECTION_RECORD", "INVALID_SYNTHETIC_PACKAGE_COMMAND",
+  "INVALID_STORED_SELECTION_ENTITY", "INVALID_STORED_HEAD_SHAPE", "NONCANONICAL_STORED_HEAD",
+  "NONCANONICAL_STORED_RECEIPT", "STORED_HEAD_RECEIPT_KEY_MISMATCH", "CONFIRMED_RECEIPT_READBACK_MISMATCH"
+]);
 function errorWithCause(message: string, cause: unknown): Error {
   const error = new Error(message);
-  Object.defineProperty(error, "cause", { value: cause, writable: true, configurable: true });
+  const diagnostic: { name?: string; statusCode?: number; code?: string } = {};
+  if (cause !== null && typeof cause === "object") {
+    const ownValue = (key: string) => {
+      const descriptor = Object.getOwnPropertyDescriptor(cause, key);
+      return descriptor && "value" in descriptor ? descriptor.value : undefined;
+    };
+    const name = ownValue("name") ?? (cause instanceof SyntaxError ? "SyntaxError" :
+      cause instanceof TypeError ? "TypeError" : cause instanceof RangeError ? "RangeError" :
+      cause instanceof Error ? "Error" : undefined);
+    const statusCode = ownValue("statusCode");
+    const code = ownValue("code");
+    const internalMessage = ownValue("message");
+    if (typeof name === "string" && diagnosticNames.has(name)) diagnostic.name = name;
+    if (typeof statusCode === "number" && Number.isInteger(statusCode) && statusCode >= 100 && statusCode <= 599)
+      diagnostic.statusCode = statusCode;
+    if (typeof code === "string" && diagnosticCodes.has(code)) diagnostic.code = code;
+    else if (typeof internalMessage === "string" && diagnosticCodes.has(internalMessage)) diagnostic.code = internalMessage;
+  }
+  Object.defineProperty(error, "cause", { value: Object.freeze(diagnostic), writable: true, configurable: true });
   return error;
 }
 function storedSelectionError(recordType: string, cause: unknown): Error {
@@ -245,7 +266,6 @@ export class SyntheticPackageSelectionRepository {
     let writeError: unknown = null;
     try { await this.table.submitTransaction(actions); }
     catch (error) {
-      if (testHarnessAssertionViolation(error)) throw error;
       writeError = error;
       // uncertain or competing write: confirm exact immutable receipt, never resubmit
     }

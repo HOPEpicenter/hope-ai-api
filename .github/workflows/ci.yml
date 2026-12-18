@@ -90,6 +90,14 @@ jobs:
         shell: pwsh
         run: ./scripts/test-community-intelligence-storage.ps1
 
+      - name: Geographic Community Intelligence protected read regressions
+        shell: pwsh
+        run: |
+          npx --no-install ts-node tests/communityIntelligence/syntheticVersionSelection.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npx --no-install ts-node tests/communityIntelligence/geographicCommunityIntelligenceHttp.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Curriculum catalog regressions
         shell: pwsh
         run: |

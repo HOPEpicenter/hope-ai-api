@@ -78,6 +78,18 @@ jobs:
           npx --no-install ts-node tests/communityIntelligence/acsTargetedExportAdapter.test.ts
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Geographic Community Intelligence snapshot regressions
+        shell: pwsh
+        run: |
+          npx --no-install ts-node tests/communityIntelligence/geographicSnapshotStorageRepository.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npx --no-install ts-node tests/communityIntelligence/geographicReadModel.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Geographic Community Intelligence isolated storage regressions
+        shell: pwsh
+        run: ./scripts/test-community-intelligence-storage.ps1
+
       - name: Curriculum catalog regressions
         shell: pwsh
         run: |

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { ACS_RELEASE, GEOGRAPHIES, findGeography, type GeographyId, type GeographyRef } from "./geography";
 
 /** 01Q contract checks only. No archive reading, trust promotion, persistence,
@@ -174,6 +175,8 @@ type CountMoe = DirectMoe | Readonly<{ kind: "derived_approximate"; value: numbe
 type Share = Readonly<{
   numerator: number; denominator: number; denominatorMoe: DirectMoe; percent: number;
   moePercentagePoints: number; method: "subset_approximate" | "ratio_fallback_approximate";
+  /** Raw symmetric approximate interval, not a new statistical method or a clipped display range. */
+  interval: Readonly<{ lowerPercent: number; upperPercent: number; extendsBeyondNaturalBounds: boolean }>;
 }>;
 type IndicatorCandidate = Readonly<{
   definition: IndicatorDefinition;
@@ -183,6 +186,9 @@ type IndicatorCandidate = Readonly<{
   Readonly<{ status: "unavailable" | "deferred"; estimate: null; countMoe: null; share: null; reason: string }>
 );
 export type GeographicSnapshotCandidate = Readonly<{
+  /** Stable provenance/version identity; multiple different candidates may share it. */
+  sourceVersionKey: string;
+  /** Content-sensitive identity of the complete canonical candidate. Not an approval or authenticity proof. */
   snapshotKey: string; status: CandidateStatus; manifest: SourceManifestCandidate;
   geography: GeographyRef; definitionRevision: typeof DEFINITION_REVISION;
   methodologyRevision: typeof METHODOLOGY_REVISION;
@@ -213,13 +219,17 @@ function candidateShare(raw: unknown, numerator: number): Share {
   const denominator = integer(v.denominator, "share.denominator", 1);
   const percent = nonnegative(v.percent, "share.percent");
   const moePercentagePoints = nonnegative(v.moePercentagePoints, "share.moePercentagePoints");
-  // Contract consistency only, not a new Census calculation or MOE algorithm.
-  if (numerator > denominator || percent > 100 || Math.abs(percent - 100 * numerator / denominator) > 1e-9 ||
-      percent - moePercentagePoints < -1e-9 || percent + moePercentagePoints > 100 + 1e-9)
+  // The point estimate must be a valid proportion. A finite approximate interval
+  // may cross its natural bounds; preserve it without clipping or declaring acceptance.
+  if (numerator > denominator || percent > 100 || Math.abs(percent - 100 * numerator / denominator) > 1e-9)
     return invalid("share.bounds");
+  const lowerPercent = percent - moePercentagePoints;
+  const upperPercent = percent + moePercentagePoints;
+  if (!Number.isFinite(lowerPercent) || !Number.isFinite(upperPercent)) return invalid("share.interval");
   if (v.method !== "subset_approximate" && v.method !== "ratio_fallback_approximate") return invalid("share.method");
   return { numerator, denominator, denominatorMoe: directMoe(v.denominatorMoe), percent,
-    moePercentagePoints, method: v.method };
+    moePercentagePoints, method: v.method,
+    interval: { lowerPercent, upperPercent, extendsBeyondNaturalBounds: lowerPercent < 0 || upperPercent > 100 } };
 }
 
 function parseIndicator(raw: unknown): IndicatorCandidate {
@@ -254,17 +264,24 @@ export function createGeographicSnapshotCandidate(manifestInput: unknown, input:
   const indicators = list(v.indicators, "snapshot.indicators").map(parseIndicator);
   const ids = indicators.map(item => item.definition.id);
   exactSet(ids, INDICATOR_DEFINITIONS.map(item => item.id), "snapshot.indicators");
-  const snapshotKey = JSON.stringify([
+  const sourceVersionKey = JSON.stringify([
     ACS_RELEASE.datasetId, ACS_RELEASE.release, ACS_RELEASE.periodStart, ACS_RELEASE.periodEnd,
     geography.geoId, geography.type, geography.boundaryVintage, manifest.packageId, manifest.evidenceKind,
     manifest.retrievedDate, manifest.archives.map(a => [a.tableId, a.archiveName, a.archiveSha256, a.byteLength,
       a.members.map(m => [m.kind, m.filename, m.sha256, m.byteLength])]),
     DEFINITION_REVISION, METHODOLOGY_REVISION
   ]);
+  // All objects are built by the strict parser and indicators have fixed order.
+  // Hash normalized contents, including uncertainty, statuses, reasons, units,
+  // definitions and provenance, rather than caller ordering or metadata alone.
+  const canonicalIndicators = INDICATOR_DEFINITIONS.map(d => indicators.find(item => item.definition.id === d.id)!);
+  const snapshotKey = "sha256:" + createHash("sha256").update(JSON.stringify([
+    "geographic-snapshot-candidate-v2", sourceVersionKey, canonicalIndicators
+  ]), "utf8").digest("hex");
   return deepFreeze({
-    snapshotKey, status: manifest.status, manifest, geography,
+    sourceVersionKey, snapshotKey, status: manifest.status, manifest, geography,
     definitionRevision: DEFINITION_REVISION, methodologyRevision: METHODOLOGY_REVISION,
-    indicators: INDICATOR_DEFINITIONS.map(d => indicators.find(item => item.definition.id === d.id)!),
+    indicators: canonicalIndicators,
     publicationStatus: "not_published" as const
   });
 }

@@ -135,7 +135,7 @@ check("share consistency, zero denominator, negative and out-of-range estimates"
   assert.throws(() => createGeographicSnapshotCandidate(fixture(), input({ estimate: -1 })), fail);
   assert.throws(() => createGeographicSnapshotCandidate(fixture(), input({ estimate: 101 })), fail);
   assert.throws(() => createGeographicSnapshotCandidate(fixture(), input({ share: { ...share, percent: 19 } })), fail);
-  assert.throws(() => createGeographicSnapshotCandidate(fixture(), input({ share: { ...share, moePercentagePoints: 30 } })), fail);
+  assert.throws(() => createGeographicSnapshotCandidate(fixture(), input({ share: { ...share, moePercentagePoints: -1 } })), fail);
 });
 check("household measures use separate denominators and no residual category", () => {
   const one = INDICATOR_DEFINITIONS.find(d => d.id === "households_with_under_18");
@@ -172,5 +172,105 @@ check("derived estimate and share must preserve approximate method labels", () =
   assert.equal(result.indicators.find(i => i.definition.id === sample.id)?.countMoe?.kind, "derived_approximate");
   assert.throws(() => createGeographicSnapshotCandidate(fixture(), input({ countMoe: { kind: "published_numeric", value: 2, raw: "2" } })), fail);
   assert.throws(() => createGeographicSnapshotCandidate(fixture(), input({ share: { ...sample.share, method: "exact" } })), fail);
+});
+check("snapshot key covers complete candidate content, not just source version", () => {
+  const make = (estimate: number, moe: number) => createGeographicSnapshotCandidate(fixture(), {
+    ...snapshotInput(), indicators: [
+      { id: "population", status: "available", estimate,
+        countMoe: { kind: "published_numeric", raw: String(moe), value: moe }, share: null, reason: null },
+      ...emptyIndicators().slice(1)
+    ]
+  });
+  const a = make(100, 3), b = make(101, 3), uncertainty = make(100, 4);
+  assert.match(a.snapshotKey, /^sha256:[0-9a-f]{64}$/);
+  assert.equal(a.sourceVersionKey, b.sourceVersionKey);
+  assert.equal(a.sourceVersionKey, uncertainty.sourceVersionKey);
+  assert.notEqual(a.snapshotKey, b.snapshotKey);
+  assert.notEqual(a.snapshotKey, uncertainty.snapshotKey);
+  assert.equal(a.snapshotKey, make(100, 3).snapshotKey);
+  const unavailable = createGeographicSnapshotCandidate(fixture(), snapshotInput());
+  const changedReason = snapshotInput();
+  changedReason.indicators[0].reason = "Different fictional unavailable reason";
+  const reasonChanged = createGeographicSnapshotCandidate(fixture(), changedReason);
+  const deferred = snapshotInput(); deferred.indicators[0].status = "deferred";
+  const statusChanged = createGeographicSnapshotCandidate(fixture(), deferred);
+  assert.equal(unavailable.sourceVersionKey, a.sourceVersionKey);
+  assert.notEqual(unavailable.snapshotKey, a.snapshotKey);
+  assert.notEqual(unavailable.snapshotKey, reasonChanged.snapshotKey);
+  assert.notEqual(unavailable.snapshotKey, statusChanged.snapshotKey);
+});
+check("canonical input reordering preserves both identities; callers cannot supply them", () => {
+  const a = fixture(), b = fixture();
+  b.archives.reverse(); b.expectedGeoIds.reverse();
+  for (const archive of b.archives) archive.members.reverse();
+  const first = snapshotInput(), second = snapshotInput();
+  second.indicators.reverse();
+  const x = createGeographicSnapshotCandidate(a, first);
+  const y = createGeographicSnapshotCandidate(b, second);
+  assert.equal(x.sourceVersionKey, y.sourceVersionKey);
+  assert.equal(x.snapshotKey, y.snapshotKey);
+  b.archives[0].members[0].sha256 = "b".repeat(64);
+  const different = createGeographicSnapshotCandidate(b, second);
+  assert.notEqual(x.sourceVersionKey, different.sourceVersionKey);
+  assert.notEqual(x.snapshotKey, different.snapshotKey);
+  assert.throws(() => createGeographicSnapshotCandidate(a, { ...first, sourceVersionKey: x.sourceVersionKey }), fail);
+  assert.throws(() => createGeographicSnapshotCandidate(a, { ...first, snapshotKey: x.snapshotKey }), fail);
+});
+function shareCandidate(estimate: number, denominator: number, percent: number, moe: number,
+  method: string = "subset_approximate", denominatorMoe: number = 2) {
+  const household = { id: "households_with_under_18", status: "available", estimate,
+    countMoe: { kind: "published_numeric", raw: "3", value: 3 },
+    share: { denominator, denominatorMoe: { kind: "published_numeric", raw: String(denominatorMoe), value: denominatorMoe },
+      percent, moePercentagePoints: moe, method }, reason: null };
+  return { ...snapshotInput(), indicators: emptyIndicators().map(item => item.id === household.id ? household : item) };
+}
+check("denominator, method and share uncertainty alter snapshot identity", () => {
+  const make = (value: unknown) => createGeographicSnapshotCandidate(fixture(), value);
+  const base = make(shareCandidate(20, 100, 20, 2));
+  const variants = [shareCandidate(20, 200, 10, 2), shareCandidate(20, 100, 20, 3),
+    shareCandidate(20, 100, 20, 2, "ratio_fallback_approximate"),
+    shareCandidate(20, 100, 20, 2, "subset_approximate", 3)];
+  for (const variant of variants) {
+    const result = make(variant);
+    assert.equal(result.sourceVersionKey, base.sourceVersionKey);
+    assert.notEqual(result.snapshotKey, base.snapshotKey);
+  }
+});
+check("finite approximate interval crossing either or both natural bounds is preserved and flagged", () => {
+  const examples = [
+    { percent: 2, moe: 5, lowerPercent: -3, upperPercent: 7, flagged: true },
+    { percent: 98, moe: 5, lowerPercent: 93, upperPercent: 103, flagged: true },
+    { percent: 50, moe: 60, lowerPercent: -10, upperPercent: 110, flagged: true },
+    { percent: 50, moe: 50, lowerPercent: 0, upperPercent: 100, flagged: false },
+    { percent: 20, moe: 2, lowerPercent: 18, upperPercent: 22, flagged: false },
+    { percent: 0, moe: 2, lowerPercent: -2, upperPercent: 2, flagged: true },
+    { percent: 100, moe: 2, lowerPercent: 98, upperPercent: 102, flagged: true }
+  ];
+  for (const example of examples) {
+    const result = createGeographicSnapshotCandidate(fixture(),
+      shareCandidate(example.percent, 100, example.percent, example.moe));
+    const share = result.indicators.find(i => i.definition.id === "households_with_under_18")?.share;
+    assert.ok(share);
+    assert.equal(share.percent, example.percent);
+    assert.equal(share.moePercentagePoints, example.moe);
+    assert.deepEqual(share.interval, { lowerPercent: example.lowerPercent,
+      upperPercent: example.upperPercent, extendsBeyondNaturalBounds: example.flagged });
+    assert.ok(Object.isFrozen(share.interval));
+    assert.equal(result.status, "synthetic_preview");
+    assert.equal(result.publicationStatus, "not_published");
+  }
+});
+check("invalid point estimates, non-finite or negative uncertainty and caller interval rejected", () => {
+  for (const invalid of [
+    shareCandidate(101, 100, 101, 2), shareCandidate(0, 100, -1, 2),
+    shareCandidate(20, 100, Number.NaN, 2), shareCandidate(20, 100, Number.POSITIVE_INFINITY, 2),
+    shareCandidate(20, 100, 20, Number.NaN), shareCandidate(20, 100, 20, Number.POSITIVE_INFINITY),
+    shareCandidate(20, 100, 20, -1), shareCandidate(20, 0, 20, 2)
+  ]) assert.throws(() => createGeographicSnapshotCandidate(fixture(), invalid), fail);
+  const input = shareCandidate(20, 100, 20, 2);
+  const injected = { ...input, indicators: input.indicators.map(item => item.share ? {
+    ...item, share: { ...item.share, interval: { lowerPercent: 0, upperPercent: 100, extendsBeyondNaturalBounds: false } }
+  } : item) };
+  assert.throws(() => createGeographicSnapshotCandidate(fixture(), injected), fail);
 });
 console.log("HOPE_COMMUNITY_INTELLIGENCE_01Q_CONTRACT_CASES=" + passed);

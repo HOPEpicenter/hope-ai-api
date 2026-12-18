@@ -1,5 +1,10 @@
 #requires -Version 7.0
 # Disconnected Community Intelligence test: owns only a temporary loopback emulator.
+param(
+    [ValidateSet('Snapshot', 'PackageSelection', 'All')]
+    [string]$Suite = 'Snapshot'
+)
+
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 
@@ -66,8 +71,14 @@ try {
     Write-Host 'HOPE_01S_OWNED_LOOPBACK_AZURITE=READY'
 
     $env:HOPE_COMMUNITY_INTELLIGENCE_AZURITE_TABLE_PORT = '11202'
-    npx --no-install ts-node tests/communityIntelligence/geographicSnapshotStorageAzurite.test.ts
-    if ($LASTEXITCODE -ne 0) { throw 'GEOGRAPHIC_SNAPSHOT_AZURITE_TEST_FAILED' }
+    if ($Suite -in @('Snapshot', 'All')) {
+        npx --no-install ts-node tests/communityIntelligence/geographicSnapshotStorageAzurite.test.ts
+        if ($LASTEXITCODE -ne 0) { throw 'GEOGRAPHIC_SNAPSHOT_AZURITE_TEST_FAILED' }
+    }
+    if ($Suite -in @('PackageSelection', 'All')) {
+        npx --no-install ts-node tests/communityIntelligence/syntheticPackageSelectionAzurite.test.ts
+        if ($LASTEXITCODE -ne 0) { throw 'SYNTHETIC_PACKAGE_SELECTION_AZURITE_TEST_FAILED' }
+    }
 }
 finally {
     $env:HOPE_COMMUNITY_INTELLIGENCE_AZURITE_TABLE_PORT = $previousPort

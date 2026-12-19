@@ -8,6 +8,30 @@ export type GeographicReviewIndicator = CandidateIndicator & Readonly<{
   denominatorUnit: CandidateIndicator["definition"]["unit"] | null;
 }>;
 
+export type GeographicAcceptedPackageInfo = Readonly<{
+  packageId: string;
+  manifestSchemaVersion: number;
+  canonicalizationVersion: string;
+  manifestSha256: string;
+  acceptanceRevision: number;
+  acceptedAtUtc: string;
+}>;
+
+export type GeographicAcceptedProfile = Readonly<{
+  schemaVersion: 1;
+  availability: "accepted_active";
+  snapshotKey: string;
+  sourcePackage: GeographicAcceptedPackageInfo;
+  geography: GeographyRef;
+  dataset: GeographicSnapshotCandidate["manifest"]["dataset"];
+  retrievedDate: string;
+  definitionRevision: GeographicSnapshotCandidate["definitionRevision"];
+  methodologyRevision: GeographicSnapshotCandidate["methodologyRevision"];
+  indicators: readonly GeographicReviewIndicator[];
+  completeness: Readonly<{ total: number; available: number; unavailable: number; deferred: number }>;
+  limitations: readonly string[];
+}>;
+
 export type GeographicCandidateReviewModel = Readonly<{
   schemaVersion: 1;
   availability: "candidate_review_only";
@@ -27,6 +51,14 @@ export type GeographicCandidateReviewModel = Readonly<{
 const LIMITATIONS = Object.freeze([
   "Candidate for disconnected review only; not an accepted or published snapshot.",
   "ACS period estimates are not current population counts or direct observations of ministry needs.",
+  "Margins of error use 90% confidence; derived margins and proportion intervals are approximate.",
+  "Raw approximate intervals may extend beyond natural bounds; unavailable values are not zero.",
+  "Geographic identifiers and boundary vintages are distinct even where numerical estimates match.",
+  "Household indicators have table-specific denominators and are not an exhaustive household partition."
+]);
+
+const ACCEPTED_LIMITATIONS = Object.freeze([
+  "Accepted ACS estimates are decision support, not current population counts or direct observations of ministry needs.",
   "Margins of error use 90% confidence; derived margins and proportion intervals are approximate.",
   "Raw approximate intervals may extend beyond natural bounds; unavailable values are not zero.",
   "Geographic identifiers and boundary vintages are distinct even where numerical estimates match.",
@@ -69,7 +101,60 @@ export function projectGeographicCandidateForReview(value: unknown): GeographicC
   });
 }
 
+export function projectGeographicAcceptedProfile(
+  value: unknown,
+  sourcePackage: GeographicAcceptedPackageInfo
+): GeographicAcceptedProfile {
+  const candidate = canonicalGeographicSnapshot(value);
+  if (candidate.status !== "candidate" ||
+      candidate.manifest.evidenceKind !== "acs_archive_candidate" ||
+      candidate.manifest.packageId !== sourcePackage.packageId ||
+      candidate.manifest.schemaVersion !== sourcePackage.manifestSchemaVersion ||
+      !/^[a-f0-9]{64}$/.test(sourcePackage.manifestSha256) ||
+      !Number.isSafeInteger(sourcePackage.acceptanceRevision) ||
+      sourcePackage.acceptanceRevision < 1 ||
+      !Number.isFinite(Date.parse(sourcePackage.acceptedAtUtc))) {
+    throw new Error("INVALID_ACCEPTED_GEOGRAPHIC_PROFILE");
+  }
+  const indicators: readonly GeographicReviewIndicator[] = Object.freeze(
+    candidate.indicators.map(indicator => {
+      const archive = candidate.manifest.archives.find(
+        item => item.tableId === indicator.definition.tableId
+      );
+      if (!archive) throw new Error("GEOGRAPHIC_REVIEW_SOURCE_UNAVAILABLE");
+      return Object.freeze({
+        ...indicator,
+        sourceReference: archive.sourceReference,
+        denominatorUnit: indicator.definition.denominatorLine === null
+          ? null
+          : indicator.definition.unit
+      });
+    })
+  );
+  return Object.freeze({
+    schemaVersion: 1,
+    availability: "accepted_active",
+    snapshotKey: candidate.snapshotKey,
+    sourcePackage: Object.freeze({ ...sourcePackage }),
+    geography: candidate.geography,
+    dataset: candidate.manifest.dataset,
+    retrievedDate: candidate.manifest.retrievedDate,
+    definitionRevision: candidate.definitionRevision,
+    methodologyRevision: candidate.methodologyRevision,
+    indicators,
+    completeness: Object.freeze({
+      total: indicators.length,
+      available: indicators.filter(indicator => indicator.status === "available").length,
+      unavailable: indicators.filter(indicator => indicator.status === "unavailable").length,
+      deferred: indicators.filter(indicator => indicator.status === "deferred").length
+    }),
+    limitations: ACCEPTED_LIMITATIONS
+  });
+}
+
 export type GeographicReadAvailability =
+  Readonly<{ selectionStatus: "available"; geography: GeographyRef;
+    snapshot: GeographicAcceptedProfile }> |
   Readonly<{ selectionStatus: "unavailable"; geography: GeographyRef; snapshot: null;
     reason: "NO_ACCEPTED_SNAPSHOT" }> |
   Readonly<{ selectionStatus: "invalid"; geography: null; snapshot: null;
@@ -77,10 +162,8 @@ export type GeographicReadAvailability =
   Readonly<{ selectionStatus: "unsupported"; geography: null; snapshot: null;
     reason: "UNSUPPORTED_GEOGRAPHY" }>;
 
-/** Safety contract for a future accepted-data read boundary. This phase has no
- * accepted version or authorization runtime. Deliberately accept selection only,
- * not a candidate, approval flag, pointer, fallback geography or caller status.
- * The function cannot expose review data or make any snapshot active. */
+/** Selection-only classification. An accepted snapshot must be resolved from
+ * the trusted active package and projected separately from candidate review. */
 export function projectGeographicReadAvailability(geoId: unknown): GeographicReadAvailability {
   if (typeof geoId !== "string" || !geoId.length) {
     return Object.freeze({ selectionStatus: "invalid", geography: null, snapshot: null,

@@ -16,9 +16,7 @@ export type GeographicCommunityIntelligenceHttpConfiguration = {
   dependencies?: ReadGeographicProfileDependencies;
 };
 
-/** Unregistered, explicitly injected, default-off GET handler for isolated
- * synthetic tests. No Azure Function registration, live configuration or
- * accepted-snapshot provider. The only successful read is typed unavailable. */
+/** Default-off GET boundary; runtime storage and authorization providers are injected. */
 export function createGeographicCommunityIntelligenceHttpHandler(
   configuration: GeographicCommunityIntelligenceHttpConfiguration = {}
 ) {
@@ -61,9 +59,15 @@ export function createGeographicCommunityIntelligenceHttpHandler(
         respond(400, { ok: false, error: "invalid_input" });
       } else if (profile.selectionStatus === "unsupported") {
         respond(404, { ok: false, error: "not_found" });
+      } else if (profile.selectionStatus === "unavailable") {
+        if (profile.snapshot !== null ||
+            profile.reason !== "NO_ACCEPTED_SNAPSHOT") {
+          respond(503, { ok: false, error: "unavailable" }); return;
+        }
+        respond(200, { ok: true, profile });
       } else {
-        // Defense in depth: this phase may never return snapshot contents.
-        if (profile.snapshot !== null || profile.reason !== "NO_ACCEPTED_SNAPSHOT") {
+        if (profile.snapshot.availability !== "accepted_active" ||
+            profile.snapshot.geography.geoId !== profile.geography.geoId) {
           respond(503, { ok: false, error: "unavailable" }); return;
         }
         respond(200, { ok: true, profile });

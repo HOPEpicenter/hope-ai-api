@@ -1,0 +1,19 @@
+{
+  "scriptFile": "../dist/functions/communityIntelligenceGeographicProfile/index.js",
+  "entryPoint": "communityIntelligenceGeographicProfile",
+  "bindings": [
+    {
+      "type": "httpTrigger",
+      "direction": "in",
+      "authLevel": "anonymous",
+      "name": "req",
+      "methods": [ "get" ],
+      "route": "community-intelligence/geographic-profile/{geoId}"
+    },
+    {
+      "type": "http",
+      "direction": "out",
+      "name": "res"
+    }
+  ]
+}

@@ -97,6 +97,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npx --no-install ts-node tests/communityIntelligence/geographicCommunityIntelligenceHttp.test.ts
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npx --no-install ts-node tests/communityIntelligence/communityIntelligenceGeographicProfileFunction.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Geographic Community Intelligence package selection regressions
         shell: pwsh

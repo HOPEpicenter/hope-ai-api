@@ -517,7 +517,7 @@ export class CommunityIntelligencePackageLifecycleRepository {
   }
 
   private async wasPreviouslyActive(
-    target: PackageBinding,
+    target: PackageBinding | null,
     state: PackageLifecycleState
   ): Promise<boolean> {
     let active: PackageBinding | null = null;
@@ -556,7 +556,8 @@ export class CommunityIntelligencePackageLifecycleRepository {
       }
       if (event.operation !== "accept") {
         active = eventBinding;
-        if (eventBinding.manifestSha256 === target.manifestSha256 &&
+        if (target &&
+            eventBinding.manifestSha256 === target.manifestSha256 &&
             eventBinding.packageId === target.packageId &&
             eventBinding.manifestSchemaVersion ===
               target.manifestSchemaVersion &&
@@ -567,11 +568,12 @@ export class CommunityIntelligencePackageLifecycleRepository {
       }
       previousEventSha256 = event.eventSha256;
     }
-    if (active?.packageId !== state.activePackageId ||
-        active?.manifestSchemaVersion !== state.activeManifestSchemaVersion ||
-        active?.canonicalizationVersion !==
+    if ((active?.packageId ?? null) !== state.activePackageId ||
+        (active?.manifestSchemaVersion ?? null) !==
+          state.activeManifestSchemaVersion ||
+        (active?.canonicalizationVersion ?? null) !==
           state.activeCanonicalizationVersion ||
-        active?.manifestSha256 !== state.activeManifestSha256) {
+        (active?.manifestSha256 ?? null) !== state.activeManifestSha256) {
       throw new Error("PACKAGE_LIFECYCLE_HISTORY_INVALID");
     }
     return targetWasActive;
@@ -611,6 +613,30 @@ export class CommunityIntelligencePackageLifecycleRepository {
 
   async inspect(): Promise<PackageLifecycleState> {
     return (await this.loadState()).state;
+  }
+
+  async getActiveAcceptedPackage(): Promise<AcceptedSourcePackage | null> {
+    const state = (await this.loadState()).state;
+    let binding: PackageBinding | null = null;
+    if (state.activeManifestSha256 !== null) {
+      if (state.activePackageId === null ||
+          state.activeManifestSchemaVersion === null ||
+          state.activeCanonicalizationVersion === null) {
+        throw new Error("INVALID_STORED_PACKAGE_LIFECYCLE_HEAD");
+      }
+      binding = {
+        packageId: state.activePackageId,
+        manifestSchemaVersion: state.activeManifestSchemaVersion,
+        canonicalizationVersion: state.activeCanonicalizationVersion,
+        manifestSha256: state.activeManifestSha256
+      };
+    }
+    const wasActive = await this.wasPreviouslyActive(binding, state);
+    if (binding === null) return null;
+    if (!wasActive) throw new Error("PACKAGE_LIFECYCLE_HISTORY_INVALID");
+    const accepted = await this.readAccepted(binding);
+    if (!accepted) throw new Error("ACTIVE_SOURCE_PACKAGE_NOT_ACCEPTED");
+    return accepted;
   }
 
   async accept(

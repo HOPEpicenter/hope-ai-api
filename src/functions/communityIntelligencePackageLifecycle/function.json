@@ -1,0 +1,19 @@
+{
+  "scriptFile": "../dist/functions/communityIntelligencePackageLifecycle/index.js",
+  "entryPoint": "communityIntelligencePackageLifecycle",
+  "bindings": [
+    {
+      "type": "httpTrigger",
+      "direction": "in",
+      "authLevel": "anonymous",
+      "name": "req",
+      "methods": [ "post" ],
+      "route": "community-intelligence/package-lifecycle"
+    },
+    {
+      "type": "http",
+      "direction": "out",
+      "name": "res"
+    }
+  ]
+}

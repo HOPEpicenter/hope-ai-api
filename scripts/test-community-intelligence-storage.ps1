@@ -1,7 +1,7 @@
 #requires -Version 7.0
 # Disconnected Community Intelligence test: owns only a temporary loopback emulator.
 param(
-    [ValidateSet('Snapshot', 'PackageSelection', 'All')]
+    [ValidateSet('Snapshot', 'PackageSelection', 'Lifecycle', 'All')]
     [string]$Suite = 'Snapshot'
 )
 
@@ -78,6 +78,16 @@ try {
     if ($Suite -in @('PackageSelection', 'All')) {
         npx --no-install ts-node tests/communityIntelligence/syntheticPackageSelectionAzurite.test.ts
         if ($LASTEXITCODE -ne 0) { throw 'SYNTHETIC_PACKAGE_SELECTION_AZURITE_TEST_FAILED' }
+    }
+    if ($Suite -in @('Lifecycle', 'All')) {
+        npx --no-install ts-node tests/communityIntelligence/sourceManifestDigest.test.ts
+        if ($LASTEXITCODE -ne 0) { throw 'SOURCE_MANIFEST_DIGEST_TEST_FAILED' }
+        npx --no-install ts-node tests/communityIntelligence/sourcePackageLifecycle.test.ts
+        if ($LASTEXITCODE -ne 0) { throw 'SOURCE_PACKAGE_LIFECYCLE_TEST_FAILED' }
+        npx --no-install ts-node tests/communityIntelligence/sourcePackageLifecycleFunction.test.ts
+        if ($LASTEXITCODE -ne 0) { throw 'SOURCE_PACKAGE_LIFECYCLE_FUNCTION_TEST_FAILED' }
+        npx --no-install ts-node tests/communityIntelligence/communityIntelligencePackageLifecycleAzurite.test.ts
+        if ($LASTEXITCODE -ne 0) { throw 'COMMUNITY_INTELLIGENCE_PACKAGE_LIFECYCLE_AZURITE_TEST_FAILED' }
     }
 }
 finally {

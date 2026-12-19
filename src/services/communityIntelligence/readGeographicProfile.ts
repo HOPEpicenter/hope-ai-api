@@ -1,4 +1,16 @@
-import { projectGeographicReadAvailability, type GeographicReadAvailability } from "../../domain/communityIntelligence/geographicReadModel";
+import {
+  projectGeographicAcceptedProfile,
+  projectGeographicReadAvailability,
+  type GeographicReadAvailability
+} from "../../domain/communityIntelligence/geographicReadModel";
+import type { GeographicSnapshotCandidate } from "../../domain/communityIntelligence/contracts";
+import {
+  isApprovedSourceManifestBinding,
+  parseCandidateSnapshotReferences,
+  verifyApprovedGeographicSnapshot,
+  type SourceManifestBinding
+} from "../../domain/communityIntelligence/sourceManifestDigest";
+import type { AcceptedSourcePackage } from "../../repositories/communityIntelligencePackageLifecycleRepository";
 import {
   resolveTrustedMinistryAuthorizationContext,
   type ResolveTrustedMinistryAuthorizationContextDependencies
@@ -8,6 +20,8 @@ import type { EntraStaffTokenVerificationConfiguration } from "../authorization/
 export type ReadGeographicProfileDependencies = {
   verification: EntraStaffTokenVerificationConfiguration;
   authorization: Pick<Required<ResolveTrustedMinistryAuthorizationContextDependencies>, "readStaffDirectory" | "resolveSigningKey">;
+  readActiveAcceptedPackage: () => Promise<AcceptedSourcePackage | null>;
+  readSnapshot: (snapshotKey: string) => Promise<GeographicSnapshotCandidate | null>;
 };
 
 export class GeographicProfileReadError extends Error {
@@ -17,10 +31,7 @@ export class GeographicProfileReadError extends Error {
   }
 }
 
-/** Disconnected read boundary using the existing trusted staff authorization.
- * Only the approved synthetic Pastor policy is modeled. No identity changes,
- * area-scoped access grant, candidate store, acceptance/selection provider,
- * environment configuration, runtime registration or communication. */
+/** Protected active-package read using the existing trusted staff authorization. */
 export async function readGeographicProfile(
   input: Readonly<{ accessToken: string; geoId: unknown }>,
   dependencies: ReadGeographicProfileDependencies
@@ -48,9 +59,57 @@ export async function readGeographicProfile(
     throw new GeographicProfileReadError("ACCESS_DENIED");
   }
 
-  // The merged 01S projection always returns snapshot:null. No candidate,
-  // synthetic simulated selection, caller assertion or unapproved data can
-  // satisfy an accepted-data read. There is intentionally no storage port.
-  try { return projectGeographicReadAvailability(geoId); }
-  catch { throw new GeographicProfileReadError("UNAVAILABLE"); }
+  const selection = projectGeographicReadAvailability(geoId);
+  if (selection.selectionStatus === "invalid" ||
+      selection.selectionStatus === "unsupported") {
+    return selection;
+  }
+  if (typeof dependencies.readActiveAcceptedPackage !== "function" ||
+      typeof dependencies.readSnapshot !== "function") {
+    throw new GeographicProfileReadError("UNAVAILABLE");
+  }
+
+  try {
+    const accepted = await dependencies.readActiveAcceptedPackage();
+    if (accepted === null) return selection;
+
+    const binding: SourceManifestBinding = {
+      packageId: accepted.packageId,
+      manifestSchemaVersion: accepted.manifestSchemaVersion,
+      canonicalizationVersion: accepted.canonicalizationVersion,
+      sha256: accepted.manifestSha256
+    };
+    if (!isApprovedSourceManifestBinding(binding)) {
+      throw new Error("SOURCE_MANIFEST_NOT_APPROVED");
+    }
+    const references = parseCandidateSnapshotReferences(
+      accepted.candidateReferences
+    );
+    const reference = references.find(
+      item => item.geoId === selection.geography.geoId
+    );
+    if (!reference) throw new Error("ACTIVE_PACKAGE_GEOGRAPHY_REFERENCE_MISSING");
+
+    const snapshot = await dependencies.readSnapshot(reference.snapshotKey);
+    if (snapshot === null) throw new Error("ACTIVE_PACKAGE_SNAPSHOT_MISSING");
+    const verified = verifyApprovedGeographicSnapshot(
+      snapshot,
+      reference,
+      binding
+    );
+    return Object.freeze({
+      selectionStatus: "available",
+      geography: selection.geography,
+      snapshot: projectGeographicAcceptedProfile(verified, {
+        packageId: accepted.packageId,
+        manifestSchemaVersion: accepted.manifestSchemaVersion,
+        canonicalizationVersion: accepted.canonicalizationVersion,
+        manifestSha256: accepted.manifestSha256,
+        acceptanceRevision: accepted.acceptanceRevision,
+        acceptedAtUtc: accepted.acceptedAtUtc
+      })
+    });
+  } catch {
+    throw new GeographicProfileReadError("UNAVAILABLE");
+  }
 }

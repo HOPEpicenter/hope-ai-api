@@ -88,6 +88,8 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'SOURCE_PACKAGE_LIFECYCLE_FUNCTION_TEST_FAILED' }
         npx --no-install ts-node tests/communityIntelligence/communityIntelligencePackageLifecycleAzurite.test.ts
         if ($LASTEXITCODE -ne 0) { throw 'COMMUNITY_INTELLIGENCE_PACKAGE_LIFECYCLE_AZURITE_TEST_FAILED' }
+        npx --no-install ts-node tests/communityIntelligence/communityIntelligenceActivePackageReadAzurite.test.ts
+        if ($LASTEXITCODE -ne 0) { throw 'COMMUNITY_INTELLIGENCE_ACTIVE_PACKAGE_READ_AZURITE_TEST_FAILED' }
     }
 }
 finally {

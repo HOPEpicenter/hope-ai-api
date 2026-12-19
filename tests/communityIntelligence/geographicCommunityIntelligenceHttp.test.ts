@@ -1,7 +1,20 @@
 import * as assert from "node:assert/strict";
 import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT, type JWTVerifyGetKey } from "jose";
 import type { CanonicalStaffIdentity } from "../../src/domain/staff/projectStaffDirectory";
-import { GEOGRAPHIES } from "../../src/domain/communityIntelligence/geography";
+import {
+  APPROVED_ACS_ARCHIVES,
+  APPROVED_ACS_CANONICALIZATION_VERSION,
+  APPROVED_ACS_CANONICAL_MANIFEST_SHA256,
+  APPROVED_ACS_PACKAGE_ID
+} from "../../src/domain/communityIntelligence/acsApprovedPackage";
+import {
+  createGeographicSnapshotCandidate,
+  INDICATOR_DEFINITIONS,
+  TABLE_IDS,
+  type GeographicSnapshotCandidate
+} from "../../src/domain/communityIntelligence/contracts";
+import { ACS_RELEASE, GEOGRAPHIES, type GeographyId } from "../../src/domain/communityIntelligence/geography";
+import type { AcceptedSourcePackage } from "../../src/repositories/communityIntelligencePackageLifecycleRepository";
 import {
   createGeographicCommunityIntelligenceHttpHandler,
   type GeographicCommunityIntelligenceHttpContext
@@ -16,6 +29,47 @@ const CLIENT = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
 const AUDIENCE = "api://synthetic-community-intelligence-http";
 let accessToken: string;
 let resolver: JWTVerifyGetKey;
+
+function candidate(geoId: GeographyId, evidenceKind: "acs_archive_candidate" | "synthetic_fixture" = "acs_archive_candidate") {
+  const manifest = {
+    schemaVersion: 1,
+    packageId: APPROVED_ACS_PACKAGE_ID,
+    evidenceKind,
+    ...ACS_RELEASE,
+    retrievedDate: "2026-12-17",
+    expectedGeoIds: GEOGRAPHIES.map(geography => geography.geoId),
+    archives: TABLE_IDS.map(tableId => APPROVED_ACS_ARCHIVES.find(archive => archive.tableId === tableId)!)
+  };
+  return createGeographicSnapshotCandidate(manifest, {
+    geoId,
+    indicators: INDICATOR_DEFINITIONS.map(definition => ({
+      id: definition.id,
+      status: "unavailable",
+      estimate: null,
+      countMoe: null,
+      share: null,
+      reason: "Synthetic read-boundary fixture"
+    }))
+  });
+}
+
+function acceptedPackage(snapshots: readonly GeographicSnapshotCandidate[]): AcceptedSourcePackage {
+  return Object.freeze({
+    recordType: "accepted-source-package",
+    schemaVersion: 1,
+    packageId: APPROVED_ACS_PACKAGE_ID,
+    manifestSchemaVersion: 1,
+    canonicalizationVersion: APPROVED_ACS_CANONICALIZATION_VERSION,
+    manifestSha256: APPROVED_ACS_CANONICAL_MANIFEST_SHA256,
+    candidateReferences: Object.freeze(snapshots.map(snapshot => Object.freeze({
+      geoId: snapshot.geography.geoId,
+      snapshotKey: snapshot.snapshotKey
+    }))),
+    acceptanceRevision: 1,
+    acceptedByStaffId: "fictional-pastor",
+    acceptedAtUtc: "2026-12-18T19:00:00.000Z"
+  });
+}
 
 async function initialize() {
   const keys = await generateKeyPair("RS256");
@@ -38,13 +92,37 @@ function setup() {
     createdAt: null, updatedAt: null, lastEventId: null, entraTenantId: TENANT,
     entraObjectId: OBJECT, email: null, phone: null, ministryAreaId: null
   };
-  const state = { staff: [staff], directoryReads: 0, keyReads: 0 };
+  const state: {
+    staff: CanonicalStaffIdentity[];
+    directoryReads: number;
+    keyReads: number;
+    packageReads: number;
+    snapshotReads: number;
+    accepted: AcceptedSourcePackage | null;
+    snapshots: Map<string, GeographicSnapshotCandidate>;
+  } = {
+    staff: [staff],
+    directoryReads: 0,
+    keyReads: 0,
+    packageReads: 0,
+    snapshotReads: 0,
+    accepted: null,
+    snapshots: new Map()
+  };
   const dependencies: ReadGeographicProfileDependencies = {
     verification: { tenantId: TENANT, audience: AUDIENCE,
       requiredPermissions: { scopes: ["staff.access"] }, allowedClientApplicationIds: [CLIENT] },
     authorization: {
       resolveSigningKey: (header, token) => { state.keyReads++; return resolver(header, token); },
       readStaffDirectory: async () => { state.directoryReads++; return state.staff; }
+    },
+    readActiveAcceptedPackage: async () => {
+      state.packageReads++;
+      return state.accepted;
+    },
+    readSnapshot: async snapshotKey => {
+      state.snapshotReads++;
+      return state.snapshots.get(snapshotKey) ?? null;
     }
   };
   const request: Request = { method: "GET", headers: { authorization: `Bearer ${accessToken}` },
@@ -73,7 +151,7 @@ async function main() {
       const response = await f.send(flag);
       assert.equal(response.status, 404);
       assert.deepEqual(response.body, { ok: false, error: "not_found" });
-      assert.equal(f.state.directoryReads + f.state.keyReads, 0);
+      assert.equal(f.state.directoryReads + f.state.keyReads + f.state.packageReads + f.state.snapshotReads, 0);
     }
   });
   await check("malformed feature configuration fails closed without reads", async () => {
@@ -81,7 +159,7 @@ async function main() {
       const f = setup();
       const response = await f.send(flag);
       assert.equal(response.status, 503);
-      assert.equal(f.state.directoryReads + f.state.keyReads, 0);
+      assert.equal(f.state.directoryReads + f.state.keyReads + f.state.packageReads + f.state.snapshotReads, 0);
     }
   });
   await check("GET-only and existing unambiguous bounded bearer parsing", async () => {
@@ -100,12 +178,12 @@ async function main() {
     assert.equal((await f.send("true", { ...f.request, rawHeaders: [
       "authorization", `Bearer ${accessToken}`, "Authorization", `Bearer ${accessToken}`
     ] })).status, 401);
-    assert.equal(f.state.directoryReads + f.state.keyReads, 0);
+    assert.equal(f.state.directoryReads + f.state.keyReads + f.state.packageReads + f.state.snapshotReads, 0);
   });
   await check("missing injected dependencies unavailable", async () => {
     const f = setup();
     assert.equal((await f.send("true", f.request, false)).status, 503);
-    assert.equal(f.state.directoryReads + f.state.keyReads, 0);
+    assert.equal(f.state.directoryReads + f.state.keyReads + f.state.packageReads + f.state.snapshotReads, 0);
   });
   await check("invalid, inactive, unlinked, and non-Pastor identity denied", async () => {
     for (const actor of [
@@ -124,9 +202,10 @@ async function main() {
         headers: { authorization: `Bearer ${actor.token}`, "x-role": "Pastor" } });
       assert.equal(response.status, 403);
       assert.deepEqual(response.body, { ok: false, error: "unauthorized" });
+      assert.equal(f.state.packageReads + f.state.snapshotReads, 0);
     }
   });
-  await check("fresh Pastor identity resolves each exact geography but never serves a snapshot", async () => {
+  await check("active Pastor with no selected package receives no snapshot", async () => {
     const f = setup();
     for (const geography of GEOGRAPHIES) {
       const response = await f.send(" TRUE ", { ...f.request, params: { geoId: geography.geoId } });
@@ -139,9 +218,92 @@ async function main() {
       assert.equal(serialized.includes(accessToken), false);
     }
     assert.equal(f.state.directoryReads, 3);
+    assert.equal(f.state.packageReads, 3);
+    assert.equal(f.state.snapshotReads, 0);
     f.state.staff[0].status = "inactive";
     assert.equal((await f.send("true")).status, 403);
     assert.equal(f.state.directoryReads, 4);
+    assert.equal(f.state.packageReads, 3);
+  });
+  await check("selected active package serves only the exact requested approved geography", async () => {
+    const f = setup();
+    const snapshots = GEOGRAPHIES.map(geography => candidate(geography.geoId));
+    f.state.accepted = acceptedPackage(snapshots);
+    for (const snapshot of snapshots) f.state.snapshots.set(snapshot.snapshotKey, snapshot);
+    for (const snapshot of snapshots) {
+      const response = await f.send("true", {
+        ...f.request,
+        params: { geoId: snapshot.geography.geoId }
+      });
+      assert.equal(response.status, 200);
+      assert.ok(response.body && typeof response.body === "object");
+      const profile = (response.body as { profile: { selectionStatus: string; snapshot: {
+        availability: string; snapshotKey: string; sourcePackage: { manifestSha256: string };
+      } } }).profile;
+      assert.equal(profile.selectionStatus, "available");
+      assert.equal(profile.snapshot.availability, "accepted_active");
+      assert.equal(profile.snapshot.snapshotKey, snapshot.snapshotKey);
+      assert.equal(profile.snapshot.sourcePackage.manifestSha256, APPROVED_ACS_CANONICAL_MANIFEST_SHA256);
+      assert.doesNotMatch(JSON.stringify(profile), /candidate_review_only|publicationStatus|acceptedByStaffId/);
+    }
+    assert.equal(f.state.packageReads, 3);
+    assert.equal(f.state.snapshotReads, 3);
+  });
+  await check("unapproved digest, mismatched reference, synthetic and missing snapshots fail closed", async () => {
+    const snapshots = GEOGRAPHIES.map(geography => candidate(geography.geoId));
+    const f = setup();
+    f.state.accepted = {
+      ...acceptedPackage(snapshots),
+      manifestSha256: "a".repeat(64)
+    };
+    for (const snapshot of snapshots) f.state.snapshots.set(snapshot.snapshotKey, snapshot);
+    assert.equal((await f.send("true")).status, 503);
+    assert.equal(f.state.snapshotReads, 0);
+
+    f.state.accepted = {
+      ...acceptedPackage(snapshots),
+      manifestSchemaVersion: 2
+    };
+    assert.equal((await f.send("true")).status, 503);
+    f.state.accepted = {
+      ...acceptedPackage(snapshots),
+      canonicalizationVersion: "HOPE-ACS-SOURCE-MANIFEST-V2"
+    };
+    assert.equal((await f.send("true")).status, 503);
+
+    f.state.accepted = acceptedPackage(snapshots);
+    const packageWithMismatchedReference = acceptedPackage(snapshots);
+    f.state.accepted = {
+      ...packageWithMismatchedReference,
+      candidateReferences: Object.freeze([
+        Object.freeze({
+          geoId: snapshots[0].geography.geoId,
+          snapshotKey: snapshots[1].snapshotKey
+        }),
+        ...snapshots.slice(1).map(snapshot => Object.freeze({
+          geoId: snapshot.geography.geoId,
+          snapshotKey: snapshot.snapshotKey
+        }))
+      ])
+    };
+    assert.equal((await f.send("true", { ...f.request, params: { geoId: snapshots[0].geography.geoId } })).status, 503);
+
+    const synthetic = GEOGRAPHIES.map(geography => candidate(geography.geoId, "synthetic_fixture"));
+    f.state.accepted = acceptedPackage(synthetic);
+    for (const snapshot of synthetic) f.state.snapshots.set(snapshot.snapshotKey, snapshot);
+    assert.equal((await f.send("true")).status, 503);
+
+    f.state.accepted = acceptedPackage(snapshots);
+    f.state.snapshots.clear();
+    assert.equal((await f.send("true")).status, 503);
+
+    f.state.accepted = acceptedPackage(snapshots);
+    const referenced = snapshots[0];
+    f.state.snapshots.set(referenced.snapshotKey, {
+      ...referenced,
+      snapshotKey: "sha256:" + "f".repeat(64)
+    });
+    assert.equal((await f.send("true")).status, 503);
   });
   await check("exact selection validation happens after authorization; no ZIP coercion or fallback", async () => {
     const f = setup();
@@ -153,6 +315,7 @@ async function main() {
     }
     f.state.staff[0].status = "inactive";
     assert.equal((await f.send("true", { ...f.request, params: { geoId: 7601 } })).status, 403);
+    assert.equal(f.state.packageReads, 0);
   });
   await check("authorization provider failure remains denied without leaking internal errors", async () => {
     const f = setup();
@@ -161,6 +324,7 @@ async function main() {
     assert.equal(response.status, 403);
     assert.deepEqual(response.body, { ok: false, error: "unauthorized" });
     assert.doesNotMatch(JSON.stringify(response.body), /fictional internal failure/);
+    assert.equal(f.state.packageReads + f.state.snapshotReads, 0);
   });
   console.log("HOPE_01T_PROTECTED_READ_BOUNDARY_CASES=" + cases);
 }

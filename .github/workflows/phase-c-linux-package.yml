@@ -63,8 +63,8 @@ jobs:
               }
           )
 
-          if ($definitions.Count -ne 96) {
-            throw "Expected 96 functions; found $($definitions.Count)"
+          if ($definitions.Count -ne 97) {
+            throw "Expected 97 functions; found $($definitions.Count)"
           }
 
           foreach ($directory in $definitions) {
@@ -143,7 +143,7 @@ jobs:
           test -f "$stage/phase-c-functions-bootstrap.cjs"
 
           count=$(find "$stage" -mindepth 2 -maxdepth 2 -name function.json | wc -l)
-          test "$count" -eq 96
+          test "$count" -eq 97
 
           mkdir -p "$emulator"
           npm install --prefix "$emulator" --no-save --no-audit --no-fund azurite@3
@@ -205,6 +205,13 @@ jobs:
             -e FUNCTIONS_WORKER_RUNTIME=node \
             -e AzureWebJobsSecretStorageType=files \
             -e AzureWebJobsDisableHomepage=true \
+            -e HOPE_COMMUNITY_INTELLIGENCE_BACKEND_MODE=isolated \
+            -e FEATURE_HOPE_COMMUNITY_INTELLIGENCE_GEOGRAPHIC_PROFILE_READ=true \
+            -e HOPE_COMMUNITY_INTELLIGENCE_TABLE_NAME=IsolatedSyntheticCommunityRead \
+            -e HOPE_ENTRA_TENANT_ID=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa \
+            -e HOPE_ENTRA_API_AUDIENCE=api://synthetic-community-intelligence \
+            -e HOPE_ENTRA_ALLOWED_CLIENT_APP_IDS=cccccccc-cccc-4ccc-8ccc-cccccccccccc \
+            -e HOPE_ENTRA_REQUIRED_SCOPES=staff.access \
             -v "$stage:/home/site/wwwroot:ro" \
             "$image"
 
@@ -238,8 +245,26 @@ jobs:
           fi
 
           echo "PASS: full package host returned health and version JSON."
+          docker exec "$fn_container" node -e '
+            (async () => {
+              const response = await fetch(
+                "http://127.0.0.1:80/api/community-intelligence/geographic-profile/1600000US3428680",
+                { signal: AbortSignal.timeout(2000) }
+              );
+              const body = await response.json();
+              if (response.status !== 401 || body.ok !== false ||
+                  body.error !== "unauthorized" ||
+                  response.headers.get("cache-control") !== "no-store") {
+                throw new Error("GEOGRAPHIC_PROFILE_HOST_AUTH_CHECK_FAILED");
+              }
+            })().catch(error => {
+              console.error(error);
+              process.exit(1);
+            });
+          '
+          echo "PASS: registered geographic profile handler rejected a missing bearer token."
           echo "PASS: both containers share network-none isolation."
-          echo "NOTE: remaining handlers were not invoked."
+          echo "NOTE: no authenticated geographic profile request was made."
 
       - name: Upload build artifact only
         uses: actions/upload-artifact@v4

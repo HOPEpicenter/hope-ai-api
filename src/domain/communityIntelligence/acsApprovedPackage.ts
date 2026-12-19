@@ -116,3 +116,7 @@ for (const archive of pins) {
 export const APPROVED_ACS_ARCHIVES = Object.freeze(pins);
 export const APPROVED_ACS_PACKAGE_ID = "acs5-2024-hope-01I-20261217";
 export const APPROVED_ACS_RETRIEVED_DATE = "2026-12-17";
+export const APPROVED_ACS_CANONICALIZATION_VERSION =
+  "HOPE-ACS-SOURCE-MANIFEST-V1";
+export const APPROVED_ACS_CANONICAL_MANIFEST_SHA256 =
+  "e9c6f44f2a2a7cd368ebeaa1dd814a18ab3f603daf8d3b7cb46ee414c4b24295";

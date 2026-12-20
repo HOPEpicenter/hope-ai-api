@@ -35,6 +35,9 @@ jobs:
       - name: Compile backend on Linux
         run: npm run build
 
+      - name: Offline dashboard custody synthetic acceptance
+        run: npx ts-node tests/authorization/offlineDashboardTokenCustodyAcceptance.test.ts
+
       - name: Remove development dependencies
         run: npm prune --omit=dev --no-audit --no-fund
 

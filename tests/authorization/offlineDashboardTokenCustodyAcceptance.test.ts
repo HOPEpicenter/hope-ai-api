@@ -162,8 +162,13 @@ async function startOwnedEmulator(
   try {
     await waitForProcessOwnedEmulator(emulator, port, () => startupOutput);
   } catch (error) {
-    await cleanupOwnedEmulator(owned).catch(() => undefined);
-    throw error;
+    let cleanupError: unknown | null = null;
+    try {
+      await cleanupOwnedEmulator(owned);
+    } catch (caughtCleanupError) {
+      cleanupError = caughtCleanupError;
+    }
+    throw reportStartupAndCleanupFailure(error, cleanupError);
   }
   if (!emulator.pid || emulator.exitCode !== null) {
     throw new Error("Dedicated emulator ownership was not established");
@@ -223,6 +228,38 @@ async function cleanupOwnedEmulator(owned: OwnedEmulator): Promise<void> {
     throw new Error("Temporary storage removed before emulator exit");
   }
   rmSync(owned.location, { recursive: true, force: true });
+}
+
+class StartupAndCleanupError extends Error {
+  readonly startupError: Error;
+  readonly cleanupError: Error;
+
+  constructor(startupError: Error, cleanupError: Error) {
+    super(
+      `Dedicated emulator startup failed (${startupError.message}); cleanup also failed (${cleanupError.message})`,
+    );
+    this.name = "StartupAndCleanupError";
+    this.startupError = startupError;
+    this.cleanupError = cleanupError;
+  }
+}
+
+function reportStartupAndCleanupFailure(
+  startupError: unknown,
+  cleanupError: unknown | null,
+): Error {
+  if (cleanupError === null) {
+    return startupError instanceof Error
+      ? startupError
+      : new Error("Dedicated emulator startup failed");
+  }
+  const startup = startupError instanceof Error
+    ? startupError
+    : new Error("Dedicated emulator startup failed");
+  const cleanup = cleanupError instanceof Error
+    ? cleanupError
+    : new Error("Dedicated emulator cleanup failed");
+  return new StartupAndCleanupError(startup, cleanup);
 }
 
 async function assertOccupiedPortSafe(port: number): Promise<void> {
@@ -339,10 +376,25 @@ async function assertStartupRaceSafe(port: number): Promise<void> {
   console.log("PASS startup race rejected foreign listener and preserved unrelated listener");
 }
 
+async function assertStartupCleanupReporting(): Promise<void> {
+  const startup = new Error("synthetic emulator startup failure");
+  const startupOnly = reportStartupAndCleanupFailure(startup, null);
+  assert.equal(startupOnly, startup);
+
+  const cleanup = new Error("synthetic emulator cleanup failure");
+  const combined = reportStartupAndCleanupFailure(startup, cleanup);
+  assert.ok(combined instanceof StartupAndCleanupError);
+  assert.equal(combined.startupError, startup);
+  assert.equal(combined.cleanupError, cleanup);
+  assert.match(combined.message, /startup failure.*cleanup failure/i);
+  console.log("PASS startup-only and startup-plus-cleanup diagnostics preserved");
+}
+
 async function main(): Promise<void> {
   await assertOccupiedPortSafe(11203);
   await assertFailedStartupSafe(11204);
   await assertStartupRaceSafe(11205);
+  await assertStartupCleanupReporting();
 
   const owned = await startOwnedEmulator(11202);
   try {

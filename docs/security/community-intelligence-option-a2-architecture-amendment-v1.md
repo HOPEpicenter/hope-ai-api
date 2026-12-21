@@ -89,28 +89,38 @@ assumed to exist.
 
 Use authorization code flow with PKCE and validate state, nonce, exact
 redirect URI, and replay protection. Require explicit account selection for
-CI sign-in and account switching. The CI session is bound to the identity
-verified by its own server-side token flow.
+CI sign-in and account switching. Ministry OS and CI are intentionally
+separate authenticated sessions and may represent different accounts.
+Clearly identify the account represented by each session. Offer an advisory
+warning when the browser can compare the accounts and they differ, together
+with explicit CI sign-out and account-switching controls. A browser-side
+comparison is only a usability safeguard: it does not bind identities,
+authorize an API call, or block a direct API request. Missing or unavailable
+comparison data must never grant access.
 
-The integration must block CI use when the independently verified Auth.js and
-CI account identities differ. Display which account each session represents
-and offer explicit CI sign-out/account switching. A browser-side comparison
-is a usability gate only: it is never evidence for backend authorization.
-Do not introduce a signed or cryptographic identity handoff in this design.
-If the identity comparison cannot be verified or either session identity is
-unavailable, block integrated CI use.
+The CI backend independently authenticates and authorizes the identity in
+the CI session's delegated token on every protected operation. The Auth.js
+session and any browser comparison do not grant CI data access. Do not
+introduce a signed or cryptographic identity handoff, shared authentication
+secret, or other identity-binding mechanism in this design.
 
 ### Cookie, CORS, and CSRF
 
-- Use an opaque, high-entropy, host-only `__Host-` CI session cookie with
-  `Secure`, `HttpOnly`, `Path=/`, and no `Domain` attribute. Keep tokens out of
-  cookies and browser storage.
+- Use an opaque session reference only in a host-only `__Host-` CI session
+  cookie. Set `Secure`, `HttpOnly`, `Path=/`, and `SameSite=Lax`; omit the
+  `Domain` attribute. Keep tokens out of cookies and browser storage.
 - Allow credentialed browser requests only from the exact
   `https://app.hopepicenter.org` origin. Never reflect arbitrary origins or
   use wildcard CORS.
-- Validate `Origin` and require CSRF protection for state-changing endpoints.
-  CORS and `SameSite` are not authentication.
-- Protect callback and logout routes against replay, fixation, open redirects,
+- For protected browser API requests where `Origin` is required, validate the
+  exact origin and independently validate a server-side CSRF proof, including
+  on state-changing endpoints. CORS and `SameSite` are not authorization or
+  complete CSRF protection.
+- Distinguish ordinary protected API requests from OAuth navigation and the
+  authorization callback. The callback may arrive through a top-level
+  cross-site navigation; validate its state, nonce, PKCE, exact redirect URI,
+  and callback correlation rather than treating it as an ordinary
+  credentialed API request. Reject replay, fixation, open redirects,
   ambiguous headers, and malformed requests. Return `no-store` responses for
   sensitive paths.
 
@@ -158,18 +168,32 @@ IDs, names, email addresses, roles, or permission claims as authorization.
 Do not duplicate canonical Staff records or create durable permissions from
 token claims.
 
-The existing geographic-profile route and authorization primitives are
-candidates for reuse. The route currently requires a delegated `staff.access`
-token; its read service resolves canonical active Staff and initially permits
-the Pastor role only. The dedicated CI app calls that backend path with its
-server-held delegated user token; it does not query Staff storage.
+The approved CI operation for this design is the existing geographic-profile
+read operation implemented by `communityIntelligenceGeographicProfile`.
+Its current delegated permission is the API scope `staff.access`. The backend
+must validate, independently and for this operation, the expected tenant and
+issuer, API audience, the dedicated CI client identity, the required
+delegated `staff.access` scope, and the permitted read operation. The backend
+must then resolve the token subject to canonical active Staff and initially
+permit the Pastor role only. Each condition is required; failure or
+ambiguity denies access. The CI app calls only this backend operation with
+its server-held delegated user token and never queries Staff storage.
 
-Before any implementation, establish a route-specific client/scope boundary.
-Do not broadly add the CI client to the shared Entra client allowlist. Review
-whether a dedicated read scope and route-specific allowlist/configuration are
-required, and ensure the CI client cannot reach unrelated routes through
-shared configuration. Missing or ambiguous client, scope, or configuration
-must deny access.
+The authorization contract is default-deny and route-specific. The dedicated
+CI client may be accepted only by the geographic-profile read operation with
+the required scope; it must not be added to
+`HOPE_ENTRA_ALLOWED_CLIENT_APP_IDS` or any equivalent shared client
+authorization boundary. Any route-specific client configuration and
+enforcement changes, including whether a separately approved narrower scope
+is needed, require separate implementation approval. Do not broaden another
+route's clients or permissions as a side effect. Missing, ambiguous, or
+unexpected client, tenant, issuer, audience, scope, operation, Staff status,
+or role denies access.
+
+The package lifecycle endpoint is not part of this CI delegated read
+contract. Preserve its existing API-key and designated-Pastor requirements;
+do not authorize lifecycle operations, source acceptance, or activation
+through the normal CI read path.
 
 Keep the normal CI read path separate from source acceptance and activation.
 The package lifecycle endpoint retains its designated-Pastor acceptance gate;
@@ -195,9 +219,10 @@ The following are proposed prerequisites, not existing configuration:
    delegated API scope, tenant consent, and credential rotation/expiry
    procedures. Store the credential server-side; define rotation overlap,
    expiry alerts, and recovery.
-4. Route-specific backend client/scope enforcement and proof that the new
-   client is not implicitly authorized for source acceptance or unrelated
-   Staff operations.
+4. Route-specific backend client/scope enforcement for the geographic-profile
+   read operation and proof that the dedicated CI client is not implicitly
+   authorized for package lifecycle, source acceptance, activation, or
+   unrelated Staff operations. Do not add it to the shared client allowlist.
 5. An Application Insights component and Log Analytics destination. Reuse an
    existing production workspace only if access isolation and remaining shared
    ingestion/retention allowances are verified. Do not log tokens or cache
@@ -220,6 +245,30 @@ The following are proposed prerequisites, not existing configuration:
 9. Confirmation of subscription eligibility and remaining shared Flex and
    Azure Monitor free allowances, regional quota headroom, GitHub runner
    eligibility, and any Entra licensing or tenant-policy requirements.
+
+### Conditional review and owner gates
+
+These are outstanding review and acceptance gates, not approved configuration
+or implementation:
+
+- Establish the actual Entra API access-token lifetime from the authorized
+  configuration. Obtain explicit owner acceptance of the residual validity
+  window after CI session/cache revocation, or separately approve additional
+  backend revocation or introspection controls.
+- Define key-version retention and encryption-key rotation, confidential
+  credential rotation and overlap, and recovery procedures. Recovery must
+  not restore expired or revoked sessions.
+- During separately authorized live infrastructure acceptance, verify the
+  Function App managed identity, resource-scoped RBAC, and protected
+  deployment isolation.
+- Obtain an independent security/owner decision on public versus private
+  networking; the cost target does not decide which controls are necessary.
+- Approve required security/audit events, retention, monitoring, and alerting,
+  and verify that sampling cannot drop required events.
+- Approve final infrastructure configuration and spending before provisioning
+  or use. The conditional $5/month planning target and existing estimate do
+  not price or approve unresolved security controls, unpriced dependencies,
+  or variable charges.
 
 ## Consolidated cost model
 
@@ -284,11 +333,25 @@ test storage to verify:
 
 - Auth.js and existing ministry, visitor-registration, follow-up, and
   discipleship behavior is unchanged.
-- Explicit account selection/switching; verified mismatch blocks integrated
-  CI use; browser comparison never grants authorization.
-- Callback state, nonce, PKCE, exact redirect, replay, wrong tenant/audience/
-  client/scope, and ID-token rejection.
-- Exact-origin CORS, cookie attributes, CSRF, and denial of other origins.
+- Explicit CI account selection/switching and clear identification of both
+  sessions; a different-account warning is advisory only. CI authorization
+  is based only on the CI identity and backend checks, never browser
+  comparison or UI state.
+- Callback state, nonce, PKCE, exact redirect, replay, wrong tenant/issuer/
+  audience/client/scope, and ID-token rejection. Verify the geographic-profile
+  read succeeds only for its configured CI client, delegated `staff.access`
+  scope, permitted operation, canonical active Staff, and Pastor role.
+- Deny package lifecycle, source acceptance, activation, unrelated ministry
+  routes, unauthorized clients, incorrect scopes, inactive Staff, and
+  unauthorized roles. Verify existing API-key and designated-Pastor lifecycle
+  requirements remain necessary.
+- Exact cookie attributes (`__Host-` prefix, `Secure`, `HttpOnly`, `Path=/`,
+  `SameSite=Lax`, no `Domain`), exact-origin credentialed CORS, independent
+  server-side CSRF proof, and denial of unauthorized cross-origin requests.
+- Reject untrusted or missing `Origin` on protected browser requests where
+  `Origin` is required, invalid CSRF proof, and invalid callback correlation.
+  Exercise OAuth top-level navigation/callback separately from ordinary
+  protected API requests; do not rely on `SameSite` or CORS alone.
 - Canonical Staff missing, ambiguous, inactive, wrong-role, and changed-status
   cases; denial after revocation.
 - Session idle/absolute expiry, two-instance refresh races, ETag conflicts,
@@ -361,7 +424,8 @@ Request substantive Hope-2018 review of:
 - Separate Function App, managed identity, storage, Key Vault, and deployment
   isolation.
 - Route-specific delegated authorization, client allowlisting, and scope.
-- Account mismatch behavior and explicit switching.
+- Advisory different-account behavior, clear session identity display, and
+  explicit CI account selection/switching.
 - Session expiry, refresh concurrency, revocation, and logout failure.
 - Residual access-token validity and required mitigation.
 - Encryption, monitoring, retention, credential rotation, and recovery.

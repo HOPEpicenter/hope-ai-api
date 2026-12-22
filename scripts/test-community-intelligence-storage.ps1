@@ -43,6 +43,7 @@ try {
         $azProcess = Start-Process -FilePath $node -ArgumentList @(
             ('"{0}"' -f $azJs),
             '--silent',
+            '--disableTelemetry',
             '--location', ('"{0}"' -f $dataDir),
             '--blobHost', '127.0.0.1',
             '--blobPort', '11200',

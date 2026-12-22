@@ -613,6 +613,7 @@ jobs:
             $azProcess = Start-Process -FilePath "node" -ArgumentList @(
               $azJs,
               "--silent",
+              "--disableTelemetry",
               "--location", $dataDir,
               "--blobHost", "127.0.0.1",
               "--blobPort", "11000",

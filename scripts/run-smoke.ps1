@@ -134,6 +134,7 @@ function Ensure-AzuriteTables {
 
   $argsCommon = @(
     "--silent",
+    "--disableTelemetry",
     "--location", $azDataDir,
     "--blobHost", "127.0.0.1", "--blobPort", "10000",
     "--queueHost","127.0.0.1", "--queuePort","10001",

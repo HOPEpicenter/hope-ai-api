@@ -20,7 +20,7 @@ async function run() {
   await new Promise<void>(resolve => listener.close(() => resolve()));
   const location = mkdtempSync(path.join(process.cwd(), ".custody-azurite-"));
   const emulator = spawn(process.execPath, [
-    require.resolve("azurite/dist/src/table/main.js"), "--silent",
+    require.resolve("azurite/dist/src/table/main.js"), "--silent", "--disableTelemetry",
     "--tableHost", "127.0.0.1", "--tablePort", String(port), "--location", location
   ], { stdio: "ignore" });
   const endpoint = `http://127.0.0.1:${port}/devstoreaccount1`;

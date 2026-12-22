@@ -112,7 +112,7 @@ function Ensure-AzuriteFromNodeModules {
 
   Write-Host "Starting Azurite (background) from node_modules..."
     $p = Start-Process -FilePath "node" -ArgumentList @(
-    $azJs, "--silent",
+    $azJs, "--silent", "--disableTelemetry",
     "--location", $azDir,
     "--debug", $azLog,
     "--tableHost", $HostName, "--tablePort", "$TablePort"
@@ -243,17 +243,17 @@ function Start-AzuriteBackground {
   $ext = [System.IO.Path]::GetExtension($src)
 
   if ($ext -eq ".ps1") {
-    $args = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $src, "--silent")
+    $args = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $src, "--silent", "--disableTelemetry")
     Start-Process -FilePath "powershell.exe" -ArgumentList $args -RedirectStandardOutput $OutLog -RedirectStandardError $ErrLog | Out-Null
     return $true
   }
 
   if ($ext -eq ".cmd" -or $ext -eq ".bat") {
-    Start-Process -FilePath "cmd.exe" -ArgumentList @("/c", "azurite", "--silent") -RedirectStandardOutput $OutLog -RedirectStandardError $ErrLog | Out-Null
+    Start-Process -FilePath "cmd.exe" -ArgumentList @("/c", "azurite", "--silent", "--disableTelemetry") -RedirectStandardOutput $OutLog -RedirectStandardError $ErrLog | Out-Null
     return $true
   }
 
-  Start-Process -FilePath $src -ArgumentList @("--silent") -RedirectStandardOutput $OutLog -RedirectStandardError $ErrLog | Out-Null
+  Start-Process -FilePath $src -ArgumentList @("--silent", "--disableTelemetry") -RedirectStandardOutput $OutLog -RedirectStandardError $ErrLog | Out-Null
   return $true
 }
 

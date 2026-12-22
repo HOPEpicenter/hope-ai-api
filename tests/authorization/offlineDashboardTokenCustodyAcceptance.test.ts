@@ -145,6 +145,7 @@ async function startOwnedEmulator(
     [
       require.resolve("azurite/dist/src/table/main.js"),
       "--silent",
+      "--disableTelemetry",
       "--tableHost",
       "127.0.0.1",
       "--tablePort",
@@ -299,6 +300,7 @@ async function assertFailedStartupSafe(port: number): Promise<void> {
     [
       require.resolve("azurite/dist/src/table/main.js"),
       "--silent",
+      "--disableTelemetry",
       "--tableHost",
       "127.0.0.1",
       "--tablePort",

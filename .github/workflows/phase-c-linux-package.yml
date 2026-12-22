@@ -173,6 +173,7 @@ jobs:
             node:22 \
             node /opt/hope-azurite/node_modules/azurite/dist/src/azurite.js \
             --silent \
+            --disableTelemetry \
             --location /tmp/hope-azurite-data \
             --blobHost 127.0.0.1 \
             --queueHost 127.0.0.1 \

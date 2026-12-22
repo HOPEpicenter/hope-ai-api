@@ -12,26 +12,43 @@ type GeographicProfileRequest = {
 };
 
 const GUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const GEOGRAPHIC_PROFILE_CLIENT_ID_ENV =
+  "HOPE_COMMUNITY_INTELLIGENCE_GEOGRAPHIC_PROFILE_CLIENT_APP_ID";
 
 function list(value: string | undefined): string[] {
   return value?.split(",").map(item => item.trim()).filter(Boolean) ?? [];
 }
 
-function verificationConfiguration(): EntraStaffTokenVerificationConfiguration | null {
-  const tenantId = process.env.HOPE_ENTRA_TENANT_ID?.trim() ?? "";
-  const audience = process.env.HOPE_ENTRA_API_AUDIENCE?.trim() ?? "";
-  const allowedClientApplicationIds = list(process.env.HOPE_ENTRA_ALLOWED_CLIENT_APP_IDS);
-  const scopes = list(process.env.HOPE_ENTRA_REQUIRED_SCOPES);
-  if (!GUID_PATTERN.test(tenantId) || !audience ||
-      allowedClientApplicationIds.length === 0 ||
-      !allowedClientApplicationIds.every(id => GUID_PATTERN.test(id)) ||
+export function createGeographicProfileVerificationConfiguration(
+  environment: Readonly<Record<string, string | undefined>> = process.env
+): EntraStaffTokenVerificationConfiguration | null {
+  const tenantId = environment.HOPE_ENTRA_TENANT_ID?.trim() ?? "";
+  const audience = environment.HOPE_ENTRA_API_AUDIENCE?.trim() ?? "";
+  const existingClientApplicationIds =
+    list(environment.HOPE_ENTRA_ALLOWED_CLIENT_APP_IDS);
+  const communityIntelligenceClientApplicationId =
+    environment[GEOGRAPHIC_PROFILE_CLIENT_ID_ENV]?.trim() ?? "";
+  const scopes = list(environment.HOPE_ENTRA_REQUIRED_SCOPES);
+  const normalizedExistingClientIds =
+    existingClientApplicationIds.map(id => id.toLowerCase());
+  if (!GUID_PATTERN.test(tenantId) ||
+      !audience ||
+      !GUID_PATTERN.test(communityIntelligenceClientApplicationId) ||
+      existingClientApplicationIds.length === 0 ||
+      !existingClientApplicationIds.every(id => GUID_PATTERN.test(id)) ||
+      normalizedExistingClientIds.includes(
+        communityIntelligenceClientApplicationId.toLowerCase()
+      ) ||
       !scopes.includes("staff.access")) {
     return null;
   }
   return {
     tenantId,
     audience,
-    allowedClientApplicationIds,
+    allowedClientApplicationIds: [
+      ...existingClientApplicationIds,
+      communityIntelligenceClientApplicationId
+    ],
     requiredPermissions: { scopes: ["staff.access"] }
   };
 }
@@ -75,7 +92,8 @@ export async function communityIntelligenceGeographicProfile(
   }
 
   const tableName = process.env.HOPE_COMMUNITY_INTELLIGENCE_TABLE_NAME?.trim() ?? "";
-  const verification = verificationConfiguration();
+  const verification =
+    createGeographicProfileVerificationConfiguration();
   if (!tableName || !verification) {
     respond(context, 503, { ok: false, error: "unavailable" });
     return;

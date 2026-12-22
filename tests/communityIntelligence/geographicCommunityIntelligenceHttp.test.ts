@@ -19,16 +19,29 @@ import {
   createGeographicCommunityIntelligenceHttpHandler,
   type GeographicCommunityIntelligenceHttpContext
 } from "../../src/functions/_shared/geographicCommunityIntelligenceHttp";
+import {
+  createGeographicProfileVerificationConfiguration
+} from "../../src/functions/communityIntelligenceGeographicProfile";
 import type { ReadGeographicProfileDependencies } from "../../src/services/communityIntelligence/readGeographicProfile";
 
 // Local synthetic signing and directory fixtures only. No credentials,
 // network, environment configuration, storage or live staff data.
 const TENANT = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const OTHER_TENANT = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
 const OBJECT = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const CLIENT = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+const EXISTING_CLIENT = "ffffffff-ffff-4fff-8fff-ffffffffffff";
 const AUDIENCE = "api://synthetic-community-intelligence-http";
 let accessToken: string;
 let resolver: JWTVerifyGetKey;
+type TokenOverrides = Readonly<{
+  tenant?: string | null;
+  issuer?: string | null;
+  audience?: string | null;
+  client?: string | null;
+  scopes?: string | null;
+}>;
+let makeAccessToken: (overrides?: TokenOverrides) => Promise<string>;
 
 function candidate(geoId: GeographyId, evidenceKind: "acs_archive_candidate" | "synthetic_fixture" = "acs_archive_candidate") {
   const manifest = {
@@ -77,12 +90,30 @@ async function initialize() {
   jwk.kid = "fictional-community-key"; jwk.alg = "RS256";
   const keySet = createLocalJWKSet({ keys: [jwk] });
   resolver = (header, token) => keySet(header, token);
-  const now = Math.floor(Date.now() / 1000);
-  accessToken = await new SignJWT({ ver: "2.0", tid: TENANT, oid: OBJECT, azp: CLIENT,
-    scp: "staff.access", role: "Pastor" })
-    .setProtectedHeader({ alg: "RS256", kid: "fictional-community-key" })
-    .setIssuer(`https://login.microsoftonline.com/${TENANT}/v2.0`)
-    .setAudience(AUDIENCE).setIssuedAt(now).setExpirationTime(now + 3600).sign(keys.privateKey);
+  makeAccessToken = async (overrides = {}) => {
+    const now = Math.floor(Date.now() / 1000);
+    const token = new SignJWT({
+      ver: "2.0",
+      tid: overrides.tenant === null ? undefined : overrides.tenant ?? TENANT,
+      oid: OBJECT,
+      azp: overrides.client === null ? undefined : overrides.client ?? CLIENT,
+      scp: overrides.scopes === null ? undefined : overrides.scopes ?? "staff.access",
+      role: "Pastor"
+    })
+      .setProtectedHeader({ alg: "RS256", kid: "fictional-community-key" })
+      .setIssuedAt(now)
+      .setExpirationTime(now + 3600);
+    const issuer = overrides.issuer === null
+      ? undefined
+      : overrides.issuer ?? `https://login.microsoftonline.com/${TENANT}/v2.0`;
+    const audience = overrides.audience === null
+      ? undefined
+      : overrides.audience ?? AUDIENCE;
+    if (issuer) token.setIssuer(issuer);
+    if (audience) token.setAudience(audience);
+    return token.sign(keys.privateKey);
+  };
+  accessToken = await makeAccessToken();
 }
 type Request = Parameters<ReturnType<typeof createGeographicCommunityIntelligenceHttpHandler>>[1];
 
@@ -109,9 +140,16 @@ function setup() {
     accepted: null,
     snapshots: new Map()
   };
+  const verification = createGeographicProfileVerificationConfiguration({
+    HOPE_ENTRA_TENANT_ID: TENANT,
+    HOPE_ENTRA_API_AUDIENCE: AUDIENCE,
+    HOPE_ENTRA_ALLOWED_CLIENT_APP_IDS: EXISTING_CLIENT,
+    HOPE_COMMUNITY_INTELLIGENCE_GEOGRAPHIC_PROFILE_CLIENT_APP_ID: CLIENT,
+    HOPE_ENTRA_REQUIRED_SCOPES: "staff.access"
+  });
+  assert.ok(verification);
   const dependencies: ReadGeographicProfileDependencies = {
-    verification: { tenantId: TENANT, audience: AUDIENCE,
-      requiredPermissions: { scopes: ["staff.access"] }, allowedClientApplicationIds: [CLIENT] },
+    verification,
     authorization: {
       resolveSigningKey: (header, token) => { state.keyReads++; return resolver(header, token); },
       readStaffDirectory: async () => { state.directoryReads++; return state.staff; }
@@ -185,6 +223,42 @@ async function main() {
     assert.equal((await f.send("true", f.request, false)).status, 503);
     assert.equal(f.state.directoryReads + f.state.keyReads + f.state.packageReads + f.state.snapshotReads, 0);
   });
+  await check("geographic route permits the dedicated client without expanding shared clients", async () => {
+    const f = setup();
+    assert.deepEqual(f.dependencies.verification.allowedClientApplicationIds,
+      [EXISTING_CLIENT, CLIENT]);
+    const existingClientToken = await makeAccessToken({ client: EXISTING_CLIENT });
+    const response = await f.send("true", {
+      ...f.request,
+      headers: { authorization: `Bearer ${existingClientToken}` }
+    });
+    assert.equal(response.status, 200);
+  });
+  await check("tenant, issuer, audience, client, and delegated scope are required", async () => {
+    const invalidTokens: Array<Readonly<{ name: string; overrides: TokenOverrides }>> = [
+      { name: "wrong tenant", overrides: { tenant: OTHER_TENANT } },
+      { name: "missing tenant", overrides: { tenant: null } },
+      { name: "wrong issuer", overrides: { issuer: "https://issuer.invalid/tenant/v2.0" } },
+      { name: "missing issuer", overrides: { issuer: null } },
+      { name: "wrong audience", overrides: { audience: "api://another-resource" } },
+      { name: "missing audience", overrides: { audience: null } },
+      { name: "unauthorized client", overrides: { client: OTHER_TENANT } },
+      { name: "missing client", overrides: { client: null } },
+      { name: "wrong scope", overrides: { scopes: "profile.read" } },
+      { name: "missing scope", overrides: { scopes: null } }
+    ];
+    for (const invalid of invalidTokens) {
+      const f = setup();
+      const token = await makeAccessToken(invalid.overrides);
+      const response = await f.send("true", {
+        ...f.request,
+        headers: { authorization: `Bearer ${token}` }
+      });
+      assert.equal(response.status, 403, invalid.name);
+      assert.equal(f.state.directoryReads, 0, invalid.name);
+      assert.equal(f.state.packageReads + f.state.snapshotReads, 0, invalid.name);
+    }
+  });
   await check("invalid, inactive, unlinked, and non-Pastor identity denied", async () => {
     for (const actor of [
       { role: "Pastor", status: "active", token: "a.b.c", linked: true },
@@ -204,6 +278,13 @@ async function main() {
       assert.deepEqual(response.body, { ok: false, error: "unauthorized" });
       assert.equal(f.state.packageReads + f.state.snapshotReads, 0);
     }
+  });
+  await check("ambiguous canonical Staff identity is denied before profile reads", async () => {
+    const f = setup();
+    f.state.staff.push({ ...f.state.staff[0], staffId: "fictional-second-pastor" });
+    const response = await f.send("true");
+    assert.equal(response.status, 403);
+    assert.equal(f.state.packageReads + f.state.snapshotReads, 0);
   });
   await check("active Pastor with no selected package receives no snapshot", async () => {
     const f = setup();

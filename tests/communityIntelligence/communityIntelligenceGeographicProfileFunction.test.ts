@@ -10,6 +10,7 @@ const names = [
   "HOPE_ENTRA_TENANT_ID",
   "HOPE_ENTRA_API_AUDIENCE",
   "HOPE_ENTRA_ALLOWED_CLIENT_APP_IDS",
+  "HOPE_COMMUNITY_INTELLIGENCE_GEOGRAPHIC_PROFILE_CLIENT_APP_ID",
   "HOPE_ENTRA_REQUIRED_SCOPES",
   "HOPE_TABLE_AUTH_MODE"
 ] as const;
@@ -33,6 +34,8 @@ function configureRuntime() {
   process.env.HOPE_ENTRA_TENANT_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
   process.env.HOPE_ENTRA_API_AUDIENCE = "api://synthetic-community-intelligence";
   process.env.HOPE_ENTRA_ALLOWED_CLIENT_APP_IDS = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  process.env.HOPE_COMMUNITY_INTELLIGENCE_GEOGRAPHIC_PROFILE_CLIENT_APP_ID =
+    "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
   process.env.HOPE_ENTRA_REQUIRED_SCOPES = "staff.access";
   process.env.HOPE_TABLE_AUTH_MODE = "invalid";
 }
@@ -70,6 +73,27 @@ async function main() {
     assert.equal((await invoke("GET")).status, 503);
 
     configureRuntime();
+    const invalidConfigurations: Array<() => void> = [
+      () => delete process.env.HOPE_ENTRA_TENANT_ID,
+      () => delete process.env.HOPE_ENTRA_API_AUDIENCE,
+      () => delete process.env.HOPE_ENTRA_ALLOWED_CLIENT_APP_IDS,
+      () => delete process.env.HOPE_ENTRA_REQUIRED_SCOPES,
+      () => delete process.env.HOPE_COMMUNITY_INTELLIGENCE_GEOGRAPHIC_PROFILE_CLIENT_APP_ID,
+      () => { process.env.HOPE_COMMUNITY_INTELLIGENCE_GEOGRAPHIC_PROFILE_CLIENT_APP_ID = "not-a-client-id"; },
+      () => { process.env.HOPE_ENTRA_ALLOWED_CLIENT_APP_IDS = "invalid-client"; },
+      () => { process.env.HOPE_ENTRA_ALLOWED_CLIENT_APP_IDS =
+        "cccccccc-cccc-4ccc-8ccc-cccccccccccc,dddddddd-dddd-4ddd-8ddd-dddddddddddd"; },
+      () => { process.env.HOPE_ENTRA_REQUIRED_SCOPES = "profile.read"; }
+    ];
+    for (const invalidate of invalidConfigurations) {
+      configureRuntime();
+      invalidate();
+      assert.equal((await invoke("GET")).status, 503);
+    }
+
+    configureRuntime();
+    assert.equal(process.env.HOPE_ENTRA_ALLOWED_CLIENT_APP_IDS,
+      "cccccccc-cccc-4ccc-8ccc-cccccccccccc");
     assert.equal((await invoke("POST")).status, 405);
     assert.equal((await invoke("GET")).status, 401);
   } finally {

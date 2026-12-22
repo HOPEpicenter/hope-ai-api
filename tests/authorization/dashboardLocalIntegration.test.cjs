@@ -57,7 +57,7 @@ async function main() {
   const azuritePort = await availablePort();
   const location = mkdtempSync(path.join(os.tmpdir(), "hope-auth-integration-"));
   const azurite = spawn(process.execPath, [
-    require.resolve("azurite/dist/src/table/main.js"), "--silent", "--tableHost", "127.0.0.1",
+    require.resolve("azurite/dist/src/table/main.js"), "--silent", "--disableTelemetry", "--tableHost", "127.0.0.1",
     "--tablePort", String(azuritePort), "--location", location
   ], { stdio: "ignore" });
   let server;

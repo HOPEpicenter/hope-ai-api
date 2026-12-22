@@ -47,6 +47,23 @@ export type OAuthSessionEstablishmentResult =
       reason: "session_establishment_denied";
     };
 
+/**
+ * Community Intelligence-specific exports. They do not change the lifetime
+ * maximum or behavior of the shared OAuth session establishment primitive.
+ */
+export const COMMUNITY_INTELLIGENCE_SESSION_IDLE_MS =
+  30 * 60 * 1000;
+export const COMMUNITY_INTELLIGENCE_SESSION_ABSOLUTE_MS =
+  8 * 60 * 60 * 1000;
+
+export function isCommunityIntelligenceSessionLifecycle(
+  idleMilliseconds: number,
+  absoluteMilliseconds: number
+): boolean {
+  return idleMilliseconds === COMMUNITY_INTELLIGENCE_SESSION_IDLE_MS &&
+    absoluteMilliseconds === COMMUNITY_INTELLIGENCE_SESSION_ABSOLUTE_MS;
+}
+
 const MAX_LIFETIME_MS = 60 * 60 * 1000;
 
 function validStaffId(value: unknown): value is string {

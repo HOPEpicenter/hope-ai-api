@@ -214,6 +214,7 @@ jobs:
             -e HOPE_ENTRA_TENANT_ID=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa \
             -e HOPE_ENTRA_API_AUDIENCE=api://synthetic-community-intelligence \
             -e HOPE_ENTRA_ALLOWED_CLIENT_APP_IDS=cccccccc-cccc-4ccc-8ccc-cccccccccccc \
+            -e HOPE_COMMUNITY_INTELLIGENCE_GEOGRAPHIC_PROFILE_CLIENT_APP_ID=dddddddd-dddd-4ddd-8ddd-dddddddddddd \
             -e HOPE_ENTRA_REQUIRED_SCOPES=staff.access \
             -v "$stage:/home/site/wwwroot:ro" \
             "$image"

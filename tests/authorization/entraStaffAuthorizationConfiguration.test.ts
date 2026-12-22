@@ -8,6 +8,8 @@ import {
 const TENANT_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const DASHBOARD_CLIENT_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const API_CLIENT_ID = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+const COMMUNITY_INTELLIGENCE_CLIENT_ID =
+  "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
 
 const validEnabledEnvironment: EntraStaffAuthorizationEnvironment = {
   FEATURE_ENTRA_ADMIN_AUTHORIZATION: "true",
@@ -16,7 +18,10 @@ const validEnabledEnvironment: EntraStaffAuthorizationEnvironment = {
   AUTH_MICROSOFT_ENTRA_ID_ID: DASHBOARD_CLIENT_ID,
   HOPE_ENTRA_REQUIRED_SCOPES: "staff.access",
   HOPE_ENTRA_REQUIRED_ROLES: "staff.reader",
-  HOPE_ENTRA_ALLOWED_CLIENT_APP_IDS: API_CLIENT_ID,
+  HOPE_ENTRA_ALLOWED_CLIENT_APP_IDS:
+    `${API_CLIENT_ID},${COMMUNITY_INTELLIGENCE_CLIENT_ID}`,
+  HOPE_COMMUNITY_INTELLIGENCE_GEOGRAPHIC_PROFILE_CLIENT_APP_ID:
+    COMMUNITY_INTELLIGENCE_CLIENT_ID,
   HOPE_ADMIN_STAFF_IDS: "canonical-admin-1,canonical-admin-2"
 };
 
@@ -70,7 +75,13 @@ function run(): void {
           scopes: ["staff.access"],
           roles: ["staff.reader"]
         },
-        allowedClientApplicationIds: [API_CLIENT_ID]
+        allowedClientApplicationIds: [
+          API_CLIENT_ID,
+          COMMUNITY_INTELLIGENCE_CLIENT_ID
+        ],
+        deniedClientApplicationIds: [
+          COMMUNITY_INTELLIGENCE_CLIENT_ID
+        ]
       },
       administratorStaffIds: [
         "canonical-admin-1",
@@ -134,10 +145,20 @@ function run(): void {
         ?.allowedClientApplicationIds,
     [API_CLIENT_ID, DASHBOARD_CLIENT_ID]
   );
+  assert.deepEqual(
+    normalizedGuids.enforcementEnabled &&
+      normalizedGuids.verificationConfiguration
+        ?.deniedClientApplicationIds,
+    [COMMUNITY_INTELLIGENCE_CLIENT_ID]
+  );
 
   const invalidRequiredValues: Array<
     Partial<EntraStaffAuthorizationEnvironment>
   > = [
+    {
+      HOPE_COMMUNITY_INTELLIGENCE_GEOGRAPHIC_PROFILE_CLIENT_APP_ID:
+        "not-a-guid"
+    },
     { HOPE_ENTRA_TENANT_ID: undefined },
     { HOPE_ENTRA_TENANT_ID: "not-a-guid" },
     { HOPE_ENTRA_API_AUDIENCE: undefined },

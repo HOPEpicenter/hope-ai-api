@@ -35,6 +35,8 @@ async function responseStatus(
 
 async function main() {
   try {
+    delete process.env
+      .HOPE_COMMUNITY_INTELLIGENCE_GEOGRAPHIC_PROFILE_CLIENT_APP_ID;
     process.env.HOPE_COMMUNITY_INTELLIGENCE_BACKEND_MODE = "production";
     process.env.FEATURE_HOPE_COMMUNITY_INTELLIGENCE_PACKAGE_LIFECYCLE = "true";
     assert.equal(await responseStatus(), 404);
@@ -97,7 +99,7 @@ async function main() {
       process.env.HOPE_ENTRA_TENANT_ID = TENANT;
       process.env.HOPE_ENTRA_API_AUDIENCE = "api://synthetic-community-intelligence";
       process.env.HOPE_ENTRA_ALLOWED_CLIENT_APP_IDS =
-        "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+        `cccccccc-cccc-4ccc-8ccc-cccccccccccc,${COMMUNITY_INTELLIGENCE_CLIENT}`;
       process.env.HOPE_COMMUNITY_INTELLIGENCE_GEOGRAPHIC_PROFILE_CLIENT_APP_ID =
         COMMUNITY_INTELLIGENCE_CLIENT;
       process.env.HOPE_ENTRA_REQUIRED_SCOPES = "staff.access";

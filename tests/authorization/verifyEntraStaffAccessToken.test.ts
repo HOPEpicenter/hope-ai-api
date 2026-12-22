@@ -18,6 +18,8 @@ const OTHER_TENANT_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const OBJECT_ID = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
 const CLIENT_APPLICATION_ID = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
 const OTHER_CLIENT_APPLICATION_ID = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+const COMMUNITY_INTELLIGENCE_CLIENT_APPLICATION_ID =
+  "ffffffff-ffff-4fff-8fff-ffffffffffff";
 const API_AUDIENCE = "api://hope-backend-test";
 const API_SCOPE = "staff.access";
 const API_ROLE = "staff.reader";
@@ -175,6 +177,39 @@ async function run(): Promise<void> {
       );
     }
   }
+
+  const sharedAllowlistWithCommunityIntelligenceClient =
+    configuration({
+      allowedClientApplicationIds: [
+        CLIENT_APPLICATION_ID,
+        COMMUNITY_INTELLIGENCE_CLIENT_APPLICATION_ID
+      ],
+      deniedClientApplicationIds: [
+        COMMUNITY_INTELLIGENCE_CLIENT_APPLICATION_ID
+      ]
+    });
+  const existingClientToken = await createToken(keys.privateKey, {
+    payload: { azp: CLIENT_APPLICATION_ID }
+  });
+  await verifyEntraStaffAccessToken(
+    existingClientToken,
+    sharedAllowlistWithCommunityIntelligenceClient,
+    keys.resolver
+  );
+  const sharedAllowlistedCommunityIntelligenceToken =
+    await createToken(keys.privateKey, {
+      payload: {
+        azp: COMMUNITY_INTELLIGENCE_CLIENT_APPLICATION_ID
+      }
+    });
+  await assert.rejects(
+    () => verifyEntraStaffAccessToken(
+      sharedAllowlistedCommunityIntelligenceToken,
+      sharedAllowlistWithCommunityIntelligenceClient,
+      keys.resolver
+    ),
+    /client application is not authorized/
+  );
 
   for (const allowedClientApplicationIds of [
     [],

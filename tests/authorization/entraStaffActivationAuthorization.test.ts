@@ -6,6 +6,8 @@ import {
 const tenantId = "783ef4b1-7e96-4a71-80dd-06865b015da9";
 const clientId = "c1717a19-c719-4ed2-8b72-e013800095de";
 const otherClientId = "33a40230-0bea-4cf9-a7e0-d33d95d38c99";
+const communityIntelligenceClientId =
+  "8d7f0db8-4fe9-4ad9-9058-5dadc385f64b";
 
 const enabled = {
   FEATURE_ENTRA_STAFF_ACTIVATION_AUTHORIZATION: "true",
@@ -14,7 +16,10 @@ const enabled = {
   AUTH_MICROSOFT_ENTRA_ID_ID: clientId,
   HOPE_ENTRA_REQUIRED_SCOPES: "HOPE.Staff.Activate",
   HOPE_ENTRA_REQUIRED_ROLES: "",
-  HOPE_ENTRA_ALLOWED_CLIENT_APP_IDS: clientId
+  HOPE_ENTRA_ALLOWED_CLIENT_APP_IDS:
+    `${clientId},${communityIntelligenceClientId}`,
+  HOPE_COMMUNITY_INTELLIGENCE_GEOGRAPHIC_PROFILE_CLIENT_APP_ID:
+    communityIntelligenceClientId
 };
 
 function fails(
@@ -59,7 +64,11 @@ function run(): void {
       scopes: ["HOPE.Staff.Activate"],
       roles: []
     },
-    allowedClientApplicationIds: [clientId]
+    allowedClientApplicationIds: [
+      clientId,
+      communityIntelligenceClientId
+    ],
+    deniedClientApplicationIds: [communityIntelligenceClientId]
   });
 
   // Administrator membership must not be required for activation.
@@ -138,6 +147,12 @@ function run(): void {
     HOPE_ENTRA_ALLOWED_CLIENT_APP_IDS: `${clientId},${clientId}`
   });
 
+  fails("malformed Community Intelligence client ID", {
+    ...enabled,
+    HOPE_COMMUNITY_INTELLIGENCE_GEOGRAPHIC_PROFILE_CLIENT_APP_ID:
+      "not-a-guid"
+  });
+
   const multipleClients =
     getEntraStaffActivationAuthorizationConfiguration({
       ...enabled,
@@ -151,6 +166,10 @@ function run(): void {
     assert.deepEqual(
       multipleClients.verificationConfiguration.allowedClientApplicationIds,
       [clientId, otherClientId]
+    );
+    assert.deepEqual(
+      multipleClients.verificationConfiguration.deniedClientApplicationIds,
+      [communityIntelligenceClientId]
     );
   }
 

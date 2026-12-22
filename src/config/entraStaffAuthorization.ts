@@ -15,6 +15,21 @@ const GUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const PERMISSION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/;
 
+export function getCommunityIntelligenceClientApplicationId(
+  environment: EntraStaffAuthorizationEnvironment
+): string | undefined {
+  const value =
+    environment.HOPE_COMMUNITY_INTELLIGENCE_GEOGRAPHIC_PROFILE_CLIENT_APP_ID
+      ?.trim();
+  if (!value) return undefined;
+  if (!GUID_PATTERN.test(value)) {
+    throw new EntraStaffAuthorizationConfigurationError(
+      "Community Intelligence client application ID must be a GUID"
+    );
+  }
+  return value.toLowerCase();
+}
+
 function requiredValue(
   environment: EntraStaffAuthorizationEnvironment,
   name: string
@@ -189,6 +204,8 @@ export function getEntraStaffAuthorizationConfiguration(
 
   const allowedClientApplicationIds =
     parseClientApplicationIds(environment);
+  const communityIntelligenceClientApplicationId =
+    getCommunityIntelligenceClientApplicationId(environment);
   const administratorStaffIds =
     parseAdministratorStaffIds(environment);
 
@@ -198,7 +215,14 @@ export function getEntraStaffAuthorizationConfiguration(
       tenantId,
       audience,
       requiredPermissions: { scopes, roles },
-      allowedClientApplicationIds
+      allowedClientApplicationIds,
+      ...(communityIntelligenceClientApplicationId
+        ? {
+            deniedClientApplicationIds: [
+              communityIntelligenceClientApplicationId
+            ]
+          }
+        : {})
     },
     administratorStaffIds
   };

@@ -1,4 +1,8 @@
 import type { EntraStaffTokenVerificationConfiguration } from "../../services/authorization/verifyEntraStaffAccessToken";
+import {
+  EntraStaffAuthorizationConfigurationError,
+  getCommunityIntelligenceClientApplicationId
+} from "../../config/entraStaffAuthorization";
 import { getTableClient } from "../_shared/tableClient";
 import { requireAuthenticatedMinistryActor } from "../_shared/authenticatedMinistryActor";
 import { GeographicSnapshotStorageRepository } from "../../repositories/geographicSnapshotStorageRepository";
@@ -32,6 +36,16 @@ function verificationConfiguration():
     list(process.env.HOPE_ENTRA_ALLOWED_CLIENT_APP_IDS);
   const scopes = list(process.env.HOPE_ENTRA_REQUIRED_SCOPES);
   const roles = list(process.env.HOPE_ENTRA_REQUIRED_ROLES);
+  let communityIntelligenceClientApplicationId: string | undefined;
+  try {
+    communityIntelligenceClientApplicationId =
+      getCommunityIntelligenceClientApplicationId(process.env);
+  } catch (error) {
+    if (error instanceof EntraStaffAuthorizationConfigurationError) {
+      return null;
+    }
+    throw error;
+  }
   if (!tenantId || !audience ||
       allowedClientApplicationIds.length === 0 ||
       !scopes.includes("staff.access")) {
@@ -41,7 +55,14 @@ function verificationConfiguration():
     tenantId,
     audience,
     allowedClientApplicationIds,
-    requiredPermissions: { scopes, roles }
+    requiredPermissions: { scopes, roles },
+    ...(communityIntelligenceClientApplicationId
+      ? {
+          deniedClientApplicationIds: [
+            communityIntelligenceClientApplicationId
+          ]
+        }
+      : {})
   };
 }
 

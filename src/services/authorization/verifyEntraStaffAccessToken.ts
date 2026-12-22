@@ -31,6 +31,7 @@ export type EntraStaffTokenVerificationConfiguration = {
     roles?: readonly string[];
   };
   allowedClientApplicationIds?: readonly string[];
+  deniedClientApplicationIds?: readonly string[];
 };
 
 export type VerifiedEntraStaffAccessToken = {
@@ -251,6 +252,9 @@ export async function verifyEntraStaffAccessToken(
   const allowedClientApplicationIds = validateClientApplicationIds(
     configuration.allowedClientApplicationIds
   );
+  const deniedClientApplicationIds = validateClientApplicationIds(
+    configuration.deniedClientApplicationIds
+  );
   const signingKeyResolver =
     resolveSigningKey ?? getSigningKeyResolver(tenantId);
   const expectedIssuer = `${ENTRA_AUTHORITY}/${tenantId}/v2.0`;
@@ -280,15 +284,29 @@ export async function verifyEntraStaffAccessToken(
     throw new Error("Only Microsoft Entra v2 access tokens are accepted");
   }
 
-  if (allowedClientApplicationIds !== undefined) {
+  if (allowedClientApplicationIds !== undefined ||
+      deniedClientApplicationIds !== undefined) {
     const clientApplicationId = payload.azp;
 
     if (
       typeof clientApplicationId !== "string" ||
-      !GUID_PATTERN.test(clientApplicationId) ||
-      !allowedClientApplicationIds.includes(
-        clientApplicationId.toLowerCase()
-      )
+      !GUID_PATTERN.test(clientApplicationId)
+    ) {
+      throw new Error(
+        "Access token client application is not authorized"
+      );
+    }
+
+    const normalizedClientApplicationId =
+      clientApplicationId.toLowerCase();
+    if (
+      deniedClientApplicationIds?.includes(
+        normalizedClientApplicationId
+      ) ||
+      (allowedClientApplicationIds !== undefined &&
+        !allowedClientApplicationIds.includes(
+          normalizedClientApplicationId
+        ))
     ) {
       throw new Error(
         "Access token client application is not authorized"

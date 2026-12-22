@@ -3,6 +3,7 @@ import type {
 } from "../services/authorization/verifyEntraStaffAccessToken";
 import {
   EntraStaffAuthorizationConfigurationError,
+  getCommunityIntelligenceClientApplicationId,
   type EntraStaffAuthorizationEnvironment
 } from "./entraStaffAuthorization";
 
@@ -140,13 +141,23 @@ export function getEntraStaffActivationAuthorizationConfiguration(
     );
   }
 
+  const communityIntelligenceClientApplicationId =
+    getCommunityIntelligenceClientApplicationId(environment);
+
   return {
     enforcementEnabled: true,
     verificationConfiguration: {
       tenantId,
       audience,
       requiredPermissions: { scopes, roles },
-      allowedClientApplicationIds
+      allowedClientApplicationIds,
+      ...(communityIntelligenceClientApplicationId
+        ? {
+            deniedClientApplicationIds: [
+              communityIntelligenceClientApplicationId
+            ]
+          }
+        : {})
     }
   };
 }

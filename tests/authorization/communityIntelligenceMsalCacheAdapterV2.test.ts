@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import type { ICachePlugin } from "@azure/msal-node";
 
 import {
   COMMUNITY_INTELLIGENCE_V2_MAX_PAYLOAD_BYTES,
@@ -862,6 +863,111 @@ async function testDelayedCallbacksDuringPendingReleaseAreRejected(): Promise<vo
   await assertDelayedCallbackRejectedDuringFinalization(false, "after");
 }
 
+async function testPostCompletionStaleCallbacksDoNotAffectNextOperation(): Promise<void> {
+  const events: string[] = [];
+  const cache = createTokenCache(events);
+  const staleBeforeTrigger = deferred();
+  const staleAfterTrigger = deferred();
+  const staleBeforeHandled = deferred();
+  const staleAfterHandled = deferred();
+  const secondAcquireStarted = deferred();
+  const continueSecondAcquire = deferred();
+  let acquireCalls = 0;
+  const adapter = new CommunityIntelligenceMsalCacheAdapterV2(
+    createCoordinator(events, {
+      acquireStarted() {
+        acquireCalls += 1;
+        if (acquireCalls === 2) secondAcquireStarted.resolve();
+      },
+      waitForAcquire() {
+        return acquireCalls === 2
+          ? continueSecondAcquire.promise
+          : Promise.resolve();
+      }
+    })
+  );
+  const msalCachePlugin: ICachePlugin = adapter;
+  assert.strictEqual(msalCachePlugin, adapter);
+
+  let staleBeforeError: unknown;
+  let staleAfterError: unknown;
+  const firstOutcome = successfulOutcome();
+  const firstResult = await adapter.runOperation(
+    { credential, account, tokenCache: cache },
+    async () => {
+      await adapter.beforeCacheAccess(context(cache, false));
+      await adapter.afterCacheAccess(context(cache, false));
+      void staleBeforeTrigger.promise.then(async () => {
+        try {
+          await adapter.beforeCacheAccess(context(cache, false));
+        } catch (error) {
+          staleBeforeError = error;
+        } finally {
+          staleBeforeHandled.resolve();
+        }
+      });
+      void staleAfterTrigger.promise.then(async () => {
+        try {
+          await adapter.afterCacheAccess(context(cache, false));
+        } catch (error) {
+          staleAfterError = error;
+        } finally {
+          staleAfterHandled.resolve();
+        }
+      });
+      return firstOutcome;
+    }
+  );
+  assert.strictEqual(firstResult, firstOutcome);
+
+  let secondOperationReturned = false;
+  const secondOutcome = successfulOutcome();
+  const secondOperation = adapter.runOperation(
+    { credential, account, tokenCache: cache },
+    async () => {
+      await adapter.beforeCacheAccess(context(cache, false));
+      await adapter.afterCacheAccess(context(cache, false));
+      secondOperationReturned = true;
+      return secondOutcome;
+    }
+  );
+  await secondAcquireStarted.promise;
+  assert.equal(secondOperationReturned, false);
+  const eventsWhileSecondOperationIsPending = [...events];
+
+  staleBeforeTrigger.resolve();
+  staleAfterTrigger.resolve();
+  await Promise.all([
+    staleBeforeHandled.promise,
+    staleAfterHandled.promise
+  ]);
+  assert.ok(
+    staleBeforeError instanceof CommunityIntelligenceMsalCacheAdapterError
+  );
+  assert.equal(staleBeforeError.status, "conflict");
+  assert.ok(
+    staleAfterError instanceof CommunityIntelligenceMsalCacheAdapterError
+  );
+  assert.equal(staleAfterError.status, "conflict");
+  assert.deepEqual(events, eventsWhileSecondOperationIsPending);
+  assert.equal(secondOperationReturned, false);
+
+  continueSecondAcquire.resolve();
+  const secondResult = await secondOperation;
+  assert.strictEqual(secondResult, secondOutcome);
+  assert.equal(secondOperationReturned, true);
+  for (const event of ["acquire", "load", "intent", "release"]) {
+    assert.equal(events.filter(value => value === event).length, 2);
+  }
+  assert.equal(
+    events.filter(value => value.startsWith("deserialize:")).length,
+    2
+  );
+  assert.equal(events.includes("serialize"), false);
+  assert.equal(events.includes("abort"), false);
+  assert.equal(events.includes("reconcile"), false);
+}
+
 async function main(): Promise<void> {
   await testTerminationDuringPendingAcquireAbortsLease();
   await testTerminationDuringPendingLoadAbortsLease();
@@ -877,6 +983,7 @@ async function main(): Promise<void> {
   await testDelayedBeforeCallbackDuringPendingSaveIsRejected();
   await testDelayedAfterCallbackDuringPendingSaveIsRejected();
   await testDelayedCallbacksDuringPendingReleaseAreRejected();
+  await testPostCompletionStaleCallbacksDoNotAffectNextOperation();
   await testDeadlineFailurePreventsSdkCall();
   await testUnchangedCacheUsesTransactionalRelease();
   await testMaximumPayloadAcceptedAndOversizeRejected();

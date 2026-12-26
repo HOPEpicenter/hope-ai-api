@@ -11,6 +11,9 @@ export type ContactHistoryFact = Readonly<{
   planId: string;
   kind: "discretionary_digital" | "qualifying_personal";
   // Only preclassified qualifying contacts/attempts belong in this ledger.
+  // For each canonical person, retain one fact per logical intent.
+  // Reconcile repeated provider events upstream; do not silently deduplicate
+  // inconsistent logical contact facts during policy evaluation.
   // "resolved" means known counted contact, not merely a resolved failure.
   state: "resolved" | "pending" | "unknown";
   occurredAt: string | null;
@@ -143,7 +146,13 @@ export function evaluateHybridFollowupCandidate(
   for (const fact of input.history) {
     if (fact === null || typeof fact !== "object" || Array.isArray(fact) || !nonblank(fact.personId))
       return { decision: "held", reason: "HISTORY_INCONSISTENT" };
-    if (fact.personId !== input.personId) continue;
+    if (fact.personId !== input.personId) {
+      // Unrelated people do not consume this person's contact allowance.
+      // The candidate's exact plan cannot belong to a different person.
+      if (fact.planId === input.planId)
+        return { decision: "held", reason: "HISTORY_INCONSISTENT" };
+      continue;
+    }
     if (fact.state !== "resolved") return { decision: "held", reason: "UNRESOLVED_CONTACT" };
     const at = instant(fact.occurredAt);
     if (at === null || at > now || !nonblank(fact.planId) || !nonblank(fact.logicalIntentId) ||
